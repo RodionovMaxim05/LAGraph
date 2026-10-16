@@ -19,6 +19,16 @@
     {                                                                                    \
         TRY_INNER(CFL_matrix_free(&iden));                                               \
         TRY_INNER(LAGraph_Free((void **)&to_new_symbols_map, msg));                      \
+        if (new_rules != NULL) {                                                         \
+            for (size_t _i = 0; _i < new_rules_count; _i++) {                            \
+                if (new_rules[_i].pat != NULL &&                                         \
+                    (new_rules[_i].pat->kind == LAGraph_PAT_EPS ||                       \
+                     new_rules[_i].pat->kind == LAGraph_PAT_PROJECT)) {                  \
+                    free((void *)new_rules[_i].pat);                                     \
+                    new_rules[_i].pat = NULL;                                            \
+                }                                                                        \
+            }                                                                            \
+        }                                                                                \
         TRY_INNER(LAGraph_Free((void **)&new_rules, msg));                               \
         for (size_t i = 0; i < new_symbols_amount; i++) {                                \
             TRY_INNER(CFL_matrix_free(&temp_matrices[i]));                               \
@@ -41,7 +51,7 @@
         LG_FREE_WORK;                                                                    \
     }
 
-#include "LAGraph_CFL_optimized_matrix_opt.h"
+#include "LAGraph_CFL_pattern.h"
 #include "LG_internal.h"
 #include <LAGraphX.h>
 
@@ -135,6 +145,7 @@
 #define OPT_FORMAT (1 << 1)
 #define OPT_LAZY (1 << 2)
 #define OPT_BLOCK (1 << 3)
+#define OPT_PAT (1 << 4)
 
 #define TRY(GrB_method)                                                                  \
     {                                                                                    \
@@ -187,6 +198,7 @@ typedef struct {
     int32_t index;
     int32_t base_index;
     int32_t count;
+    LAGraph_Pat_pattern pat;
 } CFL_Symbol;
 
 // When using the OPT_BLOCK optimization, indexed symbols must be grouped together.
@@ -211,7 +223,7 @@ typedef struct {
 // Output: CFL_Symbol **symbols and size_t *size
 static GrB_Info get_new_symbols(const LAGraph_rule_EWCNF *rules, size_t rules_count,
                                 size_t symbols_amount, CFL_Symbol **symbols, size_t *size,
-                                char *msg) {
+                                char *msg, int8_t optimizations) {
     *symbols = NULL;
     bool *checked = NULL;
 
@@ -246,6 +258,39 @@ static GrB_Info get_new_symbols(const LAGraph_rule_EWCNF *rules, size_t rules_co
     for (size_t i = 0; i < rules_count; i++) {
         LAGraph_rule_EWCNF rule = rules[i];
 
+        if ((optimizations & OPT_PAT) && rule.pat != NULL) {
+            for (int j = 0; j < 3; j++) {
+                const LAGraph_Pat_role *role = &rule.pat->role[j];
+                if (role->kind == LAGraph_PAT_SYM_PLAIN) {
+                    continue;
+                }
+
+                int64_t span = CFL_Pat_span(rule.pat, j);
+                if (checked[role->base]) continue;
+
+                // Mark the entire range of characters in the family as processed
+                for (int64_t k = role->base; k < role->base + span; k++) {
+                    checked[k] = true;
+                }
+
+                if (*size == capacity) {
+                    capacity *= 2;
+                    TRY_INNER(LAGraph_Realloc((void **)symbols, capacity, capacity / 2,
+                                            sizeof(CFL_Symbol), msg));
+                }
+
+                CFL_Symbol sym = {0};
+                sym.base_index = role->base;
+                sym.index = *size;
+                sym.pat.role = *role;
+                sym.pat.masks = rule.pat->masks;
+                sym.pat.states = rule.pat->states;
+                sym.pat.idx_count = rule.pat->idx_count;
+
+                (*symbols)[(*size)++] = sym;
+            }
+        }
+
         int32_t prods[3] = {rule.nonterm, rule.prod_A, rule.prod_B};
         int bitmasks[3] = {LAGraph_EWNCF_INDEX_NONTERM, LAGraph_EWNCF_INDEX_PROD_A,
                            LAGraph_EWNCF_INDEX_PROD_B};
@@ -260,7 +305,7 @@ static GrB_Info get_new_symbols(const LAGraph_rule_EWCNF *rules, size_t rules_co
 
             checked[prods[j]] = true;
 
-            CFL_Symbol sym;
+            CFL_Symbol sym = {0};
             sym.base_index = prods[j];
             sym.index = *size;
             sym.count = rule.indexed & bitmasks[j] ? rule.indexed_count : 0;
@@ -289,7 +334,7 @@ static GrB_Info get_new_symbols(const LAGraph_rule_EWCNF *rules, size_t rules_co
                                       sizeof(CFL_Symbol), msg));
         }
 
-        CFL_Symbol sym;
+        CFL_Symbol sym = {0};
         sym.base_index = i;
         sym.index = *size;
         sym.count = 0;
@@ -463,7 +508,7 @@ static GrB_Info get_new_symbols_map(const LAGraph_rule_EWCNF *rules, size_t rule
     }
 
     if (optimizations & OPT_BLOCK) {
-        TRY_INNER(get_new_symbols(rules, rules_count, symbols_amount, map, size, msg));
+        TRY_INNER(get_new_symbols(rules, rules_count, symbols_amount, map, size, msg, optimizations));
     } else {
         *size = symbols_amount;
         TRY_INNER(LAGraph_Calloc((void **)map, symbols_amount, sizeof(CFL_Symbol), msg));
@@ -507,6 +552,13 @@ static GrB_Info get_new_adj_matrices(const GrB_Matrix *adj_matrices, CFL_Symbol 
     for (size_t i = 0; i < map_size; i++) {
         CFL_Symbol sym = map[i];
 
+        if ((optimizations & OPT_PAT) && sym.pat.role.kind != LAGraph_PAT_SYM_PLAIN) {
+            GrB_Index nrows, ncols;
+            TRY_INNER(CFL_Pat_shape(&sym.pat, n, &nrows, &ncols));
+            TRY_INNER(GrB_Matrix_new(&((*new_adj_matrices_p)[i]), GrB_BOOL, nrows, ncols));
+            continue;
+        }
+
         if (sym.count == 0) {
             TRY_INNER(
                 GrB_Matrix_dup(&(*new_adj_matrices_p)[i], adj_matrices[sym.base_index]));
@@ -533,6 +585,7 @@ static GrB_Info get_new_rules(const LAGraph_rule_EWCNF *rules, size_t rules_coun
                               LAGraph_rule_EWCNF **new_rules, size_t *new_rules_count,
                               char *msg, int8_t optimizations) {
     *new_rules_count = 0;
+
 #undef FREE_INNER
 
 #define FREE_INNER()                                                                     \
@@ -549,20 +602,63 @@ static GrB_Info get_new_rules(const LAGraph_rule_EWCNF *rules, size_t rules_coun
         LAGraph_Calloc((void **)new_rules, rules_count, sizeof(LAGraph_rule_EWCNF), msg));
     for (size_t i = 0; i < rules_count; i++) {
         LAGraph_rule_EWCNF rule = rules[i];
+
+        if ((optimizations & OPT_PAT) && rule.pat != NULL) {
+            // Check whether we have already added a rule with this same descriptor 'pat'
+            bool already_added = false;
+            if (rule.pat->kind != LAGraph_PAT_EPS && rule.pat->kind != LAGraph_PAT_PROJECT) {
+                for (size_t k = 0; k < *new_rules_count; k++) {
+                    if ((*new_rules)[k].pat == rule.pat) {
+                        already_added = true;
+                        break;
+                    }
+                }
+            }
+            if (already_added) continue; // Skipping duplicate macro rules
+        }
+
         LAGraph_rule_EWCNF new_rule = rule;
+
+        // EPS/PROJECT descriptors are not deduplicated. Their concrete block is
+        // identified by an original symbol id, which is lost when the rule is remapped
+        // to the compressed OPT_BLOCK numbering. Preserve it in the descriptor before
+        // rewriting the rule fields.
+        if ((optimizations & OPT_PAT) && rule.pat != NULL) {
+            if (rule.pat->kind == LAGraph_PAT_EPS || rule.pat->kind == LAGraph_PAT_PROJECT) {
+                LAGraph_rule_Pat *pat_copy = malloc(sizeof(LAGraph_rule_Pat));
+                if (pat_copy == NULL) {
+                    return GrB_OUT_OF_MEMORY;
+                }
+
+                *pat_copy = *rule.pat;
+
+                if (rule.pat->kind == LAGraph_PAT_EPS) {
+                    pat_copy->block_symbol = rule.nonterm;
+                } else {
+                    pat_copy->block_symbol = rule.prod_A;
+                }
+
+                new_rule.pat = pat_copy;
+            } else {
+                new_rule.pat = rule.pat;
+            }
+        }
 
         for (size_t i_sym = 0; i_sym < map_size; i_sym++) {
             CFL_Symbol sym = map[i_sym];
 
-            if (rule.nonterm != -1 && rule.nonterm == sym.base_index) {
-                new_rule.nonterm = sym.index;
+            int64_t span = 1;
+            if ((optimizations & OPT_PAT) && sym.pat.role.kind != LAGraph_PAT_SYM_PLAIN) {
+                span = (int64_t)sym.pat.masks * sym.pat.states * sym.pat.states;
+                if (sym.pat.role.kind == LAGraph_PAT_SYM_PATILY)
+                    span *= sym.pat.idx_count;
             }
-            if (rule.prod_A != -1 && rule.prod_A == sym.base_index) {
-                new_rule.prod_A = sym.index;
-            }
-            if (rule.prod_B != -1 && rule.prod_B == sym.base_index) {
-                new_rule.prod_B = sym.index;
-            }
+
+            #define IN_SYM(id) ((id) != -1 && (id) >= sym.base_index && (id) < sym.base_index + span)
+                if (IN_SYM(rule.nonterm)) new_rule.nonterm = sym.index;
+                if (IN_SYM(rule.prod_A))  new_rule.prod_A  = sym.index;
+                if (IN_SYM(rule.prod_B))  new_rule.prod_B  = sym.index;
+            #undef IN_SYM
         }
 
         (*new_rules)[(*new_rules_count)++] = new_rule;
@@ -659,7 +755,7 @@ GrB_Info LAGraph_CFL_reachability_adv(
 #define FREE_INNER()
 
     // Declare workspace and clear the msg string, if not NULL
-    CFL_Matrix **delta_matrices, **matrices, **temp_matrices;
+    CFL_Matrix **delta_matrices = NULL, **matrices = NULL, **temp_matrices = NULL;
     CFL_Matrix *iden = NULL;
     GrB_Matrix identity_matrix = NULL;
 
@@ -670,8 +766,11 @@ GrB_Info LAGraph_CFL_reachability_adv(
     size_t new_rules_count = 0;
     CFL_Symbol *to_new_symbols_map = NULL;
 
+    Pat_Context pat_ctx = {0};
+    bool use_pat_ctx = false;
+
     LG_CLEAR_MSG;
-    size_t msg_len = 0; // For error formatting
+    size_t msg_len = 0;
 
     TRY(LAGraph_Calloc((void **)&delta_matrices, symbols_amount, sizeof(CFL_Matrix *),
                        msg));
@@ -836,12 +935,39 @@ GrB_Info LAGraph_CFL_reachability_adv(
     TRY(GrB_Vector_free(&v_diag));
     TRY(CFL_matrix_from_base(&iden, identity_matrix));
 
+    if (optimizations & OPT_PAT) {
+        for (size_t i = 0; i < new_rules_count; i++) {
+            if (new_rules[i].pat != NULL) {
+                const LAGraph_rule_Pat *pat = new_rules[i].pat;
+                GrB_Index N = pat->masks;
+                GrB_Index R = pat->states;
+                GrB_Index np = n * R;
+
+                if (!use_pat_ctx) {
+                    TRY(CFL_Pat_context_init(&pat_ctx, N, R, np, pat->group));
+                    use_pat_ctx = true;
+                } else {
+                    // Verify that the remaining rules have identical global parameters
+                    if (pat_ctx.N != N || pat_ctx.R != R || pat_ctx.np != np || pat_ctx.group != pat->group) {
+                        CFL_Pat_context_free(&pat_ctx);
+                        LG_ASSERT_MSG(false, GrB_INVALID_VALUE,
+                                      "Incompatible Pat rule parameters in grammar.");
+                    }
+                }
+            }
+        }
+    }
+
     // Rule [Variable -> eps]
     for (size_t i = 0; i < eps_rules_count; i++) {
         LAGraph_rule_EWCNF eps_rule = new_rules[eps_rules[i]];
         CFL_Matrix *nonterm_matrix = delta_matrices[eps_rule.nonterm];
 
-        TRY(CFL_wise(nonterm_matrix, nonterm_matrix, iden, true, optimizations));
+        if ((optimizations & OPT_PAT) && eps_rule.pat != NULL && eps_rule.pat->kind == LAGraph_PAT_EPS) {
+            TRY(CFL_Pat_eps(nonterm_matrix, eps_rule.pat, n, optimizations));
+        } else {
+            TRY(CFL_wise(nonterm_matrix, nonterm_matrix, iden, true, optimizations));
+        }
     }
 
     // Rule [Variable -> Variable1 Variable2]
@@ -874,11 +1000,11 @@ GrB_Info LAGraph_CFL_reachability_adv(
             CFL_Matrix *B = delta_matrices[bin_rule.prod_B];
             CFL_Matrix *C = temp_matrices[bin_rule.nonterm];
 
-            TRY_I(CFL_mxm(C, A, B, true, false, optimizations));
+            TRY_I(CFL_mxm(C, A, B, true, false, optimizations, bin_rule.pat, use_pat_ctx ? &pat_ctx : NULL));
         }
         TIMER_STOP("MXM 1", &mxm1);
 
-        TIMER_START()
+        TIMER_START();
         for (size_t i = 0; i < new_symbols_amount; i++) {
             CFL_Matrix *A = delta_matrices[i];
             CFL_Matrix *C = matrices[i];
@@ -887,14 +1013,14 @@ GrB_Info LAGraph_CFL_reachability_adv(
         }
         TIMER_STOP("WISE 1", &wise1);
 
-        TIMER_START()
+        TIMER_START();
         for (size_t i = 0; i < bin_rules_count; i++) {
             LAGraph_rule_EWCNF bin_rule = new_rules[bin_rules[i]];
             CFL_Matrix *A = matrices[bin_rule.prod_B];
             CFL_Matrix *B = delta_matrices[bin_rule.prod_A];
             CFL_Matrix *C = temp_matrices[bin_rule.nonterm];
 
-            TRY(CFL_mxm(C, A, B, true, true, optimizations));
+            TRY_I(CFL_mxm(C, A, B, true, true, optimizations, bin_rule.pat, use_pat_ctx ? &pat_ctx : NULL));
         }
         TIMER_STOP("MXM 2", &mxm2);
 
@@ -938,10 +1064,19 @@ GrB_Info LAGraph_CFL_reachability_adv(
            mxm2, wise2, rsubt);
 #endif
 
+    if (use_pat_ctx) {
+        CFL_Pat_context_free(&pat_ctx);
+    }
+
     // get outputs matrices
     for (size_t i = 0; i < new_symbols_amount; i++) {
         CFL_Symbol sym = to_new_symbols_map[i];
-        TRY(split_CFL_matrix(outputs + sym.base_index, matrices[i], optimizations));
+
+        if ((optimizations & OPT_PAT) && sym.pat.role.kind != LAGraph_PAT_SYM_PLAIN) {
+            TRY(CFL_Pat_split(outputs, matrices[i], &sym.pat, n, optimizations));
+        } else {
+            TRY(split_CFL_matrix(outputs + sym.base_index, matrices[i], optimizations));
+        }
     }
 
     LG_FREE_WORK;
