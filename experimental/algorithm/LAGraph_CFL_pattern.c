@@ -1188,7 +1188,7 @@ GrB_Info CFL_Pat_matrix_mxm(Matrix *output, Matrix *first, Matrix *second, bool 
     if (nv > 0) {
         PAT_TRY(CFL_matrix_from_base(&tmp, res));
         res = NULL; // Owned by tmp
-        PAT_TRY(matrix_wise_block(output, output, tmp, false, optimizations));
+        PAT_TRY(CFL_wise(output, output, tmp, false, optimizations));
     }
 
 done:
