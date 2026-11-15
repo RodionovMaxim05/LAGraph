@@ -1210,6 +1210,10 @@ cfl_process_binary_rules(const BinaryIndex *bin_idx, const CFL_RowPresence *rp,
 
                     for (size_t sub_r = r; sub_r < r_b_end; sub_r++) {
                         int32_t C = bin_idx->rules[sub_r].C;
+                        if (!row_presence_has(rp, C, k)) {
+                            continue;
+                        }
+
                         const PathsView *v_c = &fast_paths[C];
                         GrB_Index l_c, h_c;
 
