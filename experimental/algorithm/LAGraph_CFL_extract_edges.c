@@ -1,16 +1,23 @@
 //------------------------------------------------------------------------------
-// LAGraph_CFL_Edges_advanced.c: Advanced extraction of terminal edges involved
-// in at least one Context-Free Language (CFL) derivation for selected pair sets.
+// LAGraph_CFL_extract_edges_multi.c: Parallelized advanced extraction of terminal
+// edges involved in at least one Context-Free Language (CFL) derivation for
+// selected pair sets.
 //
 // Key Optimizations:
+//  - Flat per-thread reusable TLS worklists ({A, i, j}) with zero inter-level frees.
+//  - Two-stage merge: adaptive serial/parallel Counting Sort by symbol A followed
+//    by dual-mode LSD Radix Sort by (src_node, dst_node).
+//  - Work-proportional OpenMP thread scaling via GRAIN thresholds.
+//  - Zero-TLS serial fast path for small BFS levels (direct write to next.q).
+//  - Lock-free atomic bitwise claim operations (cfl_bit_test_and_set_atomic).
 //  - De-multiplexed Frontier by non-terminal symbol A (CFL_Frontier).
 //  - 16-byte state items {i, j} with 64-bit GrB_Index.
 //  - 11-bit LSD Radix Sort with bitwise mask-based pass skipping (OR ^ AND).
 //  - Hybrid fallback to qsort for small frontiers (n < 512).
 //  - Merging F = {j_1 < j_2 < ... < j_m} with rows of matrices B, C and adj[a]
-// using cfl_gallop_search.
+//    using cfl_gallop_search.
 //  - Zero-copy HyperCSR unpack without GrB_Matrix_dup, qsort, or dense row
-// offsets.
+//    offsets.
 //  - Usage of PathsView (bucket index), CFL_RowPresence, and visited bitsets.
 //------------------------------------------------------------------------------
 
@@ -21,6 +28,21 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_OPENMP)
+#include <omp.h>
+#else
+static inline int omp_get_max_threads(void) {
+    return 1;
+}
+static inline int omp_get_thread_num(void) {
+    return 0;
+}
+#endif
+
+#ifndef MIN
+#define MIN(a, b) (((a) < (b)) ? (a) : (b))
+#endif
 
 // Memory budget divisor for bucket index allocation.
 #define BUCKET_MEM_BUDGET_DIVISOR 4
@@ -35,6 +57,12 @@
 #define RADIX_BITS 11
 #define RADIX_SIZE (1u << RADIX_BITS)
 #define SORT_SMALL 512
+
+// Threshold for switching to intra-symbol parallel radix sort.
+#define BIG_SYMBOL_THRESHOLD (1u << 20)
+
+// Minimum work volume (vertex pairs) per OpenMP thread.
+#define CFL_PARALLEL_GRAIN (1u << 13)
 
 // --- Grammar & Rule Indices ---
 
@@ -106,13 +134,20 @@ typedef struct {
     uint64_t *bits; // Bit array [n * words] indexed by [row * words + word]
 } CFL_RowPresence;
 
-// --- BFS Frontier & Output Buffers ---
+// --- BFS Frontier & Parallel Worklists ---
 
 // Represents a pair of vertex indices (i, j) in graph traversal
 typedef struct {
     GrB_Index src_node;
     GrB_Index dst_node;
 } CFL_VertexPair;
+
+// Flat TLS entry storing target nonterminal A alongside vertex pair (i, j)
+typedef struct {
+    int32_t A;
+    GrB_Index src_node;
+    GrB_Index dst_node;
+} CFL_FlatPair;
 
 // Dynamic queue for vertex pairs associated with a specific nonterminal symbol
 typedef struct {
@@ -128,13 +163,20 @@ typedef struct {
     size_t active_count; // Number of active nonterminals
 } CFL_Frontier;
 
-// Dynamic coordinate buffer (COO) accumulating extracted terminal edges (i, j).
+// Flat reusable thread-local storage (TLS) buffer
 typedef struct {
-    GrB_Index *rows; // Source vertex indices i
-    GrB_Index *cols; // Destination vertex indices j
-    size_t n;        // Current number of buffered edges
-    size_t cap;      // Allocated capacity of `rows` and `cols` in elements
-} CFL_EdgeBuffer;
+    CFL_FlatPair *v; // Contiguous buffer of flat pairs {A, i, j}
+    size_t n;        // Current number of buffered pairs
+    size_t cap;      // Allocated capacity of `v` in elements
+} ThreadLocalWorklist;
+
+// Work unit representing a contiguous group of pairs sharing (A, i)
+typedef struct {
+    int32_t A;
+    GrB_Index i;
+    size_t start_offset;
+    size_t count;
+} CFL_Task;
 
 // --- Low-Level Bitwise & Search Helpers ---
 
@@ -149,11 +191,21 @@ static inline size_t cfl_grow_capacity(size_t current_cap, size_t min_needed) {
     return new_cap;
 }
 
-static inline bool cfl_bit_test_and_set(uint64_t *visited, GrB_Index p) {
+// Non-atomic test-and-set on the 'visited' bitset (for single-threaded execution).
+static inline bool cfl_bit_test_and_set_serial(uint64_t *visited, GrB_Index p) {
     uint64_t m = UINT64_C(1) << (p & 63);
     bool old = (visited[p >> 6] & m) != 0;
     visited[p >> 6] |= m;
     return old;
+}
+
+// Thread-safe atomic test-and-set on the 'visited' bitset using test-and-test-and-set.
+static inline bool cfl_bit_test_and_set_atomic(uint64_t *visited, GrB_Index p) {
+    uint64_t m = UINT64_C(1) << (p & 63);
+    if (__atomic_load_n(&visited[p >> 6], __ATOMIC_RELAXED) & m) {
+        return true;
+    }
+    return (__atomic_fetch_or(&visited[p >> 6], m, __ATOMIC_RELAXED) & m) != 0;
 }
 
 // Exponential search (galloping search) helper to locate elements in sorted arrays.
@@ -201,22 +253,49 @@ static inline bool cfl_gallop_next_match(const GrB_Index *a, size_t a_len, size_
     return false;
 }
 
-// --- Queue & Frontier Operations ---
+// --- Queue, TLS & Frontier Operations ---
+
+static inline GrB_Info cfl_pair_queue_reserve(CFL_PairQueue *q, size_t min_needed) {
+    if (min_needed <= q->cap) {
+        return GrB_SUCCESS;
+    }
+    size_t nc = cfl_grow_capacity(q->cap, min_needed);
+    if (nc < q->cap || nc > SIZE_MAX / sizeof(CFL_VertexPair)) {
+        return GrB_OUT_OF_MEMORY;
+    }
+    GrB_Info info =
+        LAGraph_Realloc((void **)&q->v, nc, q->cap, sizeof(CFL_VertexPair), NULL);
+    if (info != GrB_SUCCESS) {
+        return info;
+    }
+    q->cap = nc;
+    return GrB_SUCCESS;
+}
 
 static inline GrB_Info cfl_pair_queue_push(CFL_PairQueue *q, CFL_VertexPair pair) {
-    if (q->n == q->cap) {
-        size_t nc = cfl_grow_capacity(q->cap, q->n + 1);
-        if (nc < q->cap || nc > SIZE_MAX / sizeof(CFL_VertexPair)) {
+    GrB_Info info = cfl_pair_queue_reserve(q, q->n + 1);
+    if (info != GrB_SUCCESS) {
+        return info;
+    }
+    q->v[q->n++] = pair;
+    return GrB_SUCCESS;
+}
+
+static inline GrB_Info cfl_flat_tls_push(ThreadLocalWorklist *tls_buf, int32_t A,
+                                         GrB_Index i, GrB_Index j) {
+    if (tls_buf->n == tls_buf->cap) {
+        size_t nc = cfl_grow_capacity(tls_buf->cap, tls_buf->n + 1);
+        if (nc < tls_buf->cap || nc > SIZE_MAX / sizeof(CFL_FlatPair)) {
             return GrB_OUT_OF_MEMORY;
         }
-        GrB_Info info =
-            LAGraph_Realloc((void **)&q->v, nc, q->cap, sizeof(CFL_VertexPair), NULL);
+        GrB_Info info = LAGraph_Realloc((void **)&tls_buf->v, nc, tls_buf->cap,
+                                        sizeof(CFL_FlatPair), NULL);
         if (info != GrB_SUCCESS) {
             return info;
         }
-        q->cap = nc;
+        tls_buf->cap = nc;
     }
-    q->v[q->n++] = pair;
+    tls_buf->v[tls_buf->n++] = (CFL_FlatPair){A, i, j};
     return GrB_SUCCESS;
 }
 
@@ -251,6 +330,10 @@ static GrB_Info cfl_sort_pair_queue(CFL_PairQueue *q, CFL_PairQueue *tmp) {
 
     GrB_Index diff[2] = {or_dst ^ and_dst,
                          or_src ^ and_src}; // 0 = dst_node, 1 = src_node
+    if (diff[0] == 0 && diff[1] == 0) {
+        return GrB_SUCCESS;
+    }
+
     if (tmp->cap < n) {
         GrB_Info info =
             LAGraph_Realloc((void **)&tmp->v, n, tmp->cap, sizeof(CFL_VertexPair), NULL);
@@ -326,6 +409,134 @@ static GrB_Info cfl_sort_pair_queue(CFL_PairQueue *q, CFL_PairQueue *tmp) {
     return GrB_SUCCESS;
 }
 
+// Intra-symbol parallel LSD radix sort for large pair queues (>= BIG_SYMBOL_THRESHOLD).
+static GrB_Info cfl_sort_pair_queue_parallel(CFL_PairQueue *q, CFL_PairQueue *tmp,
+                                             int max_threads) {
+    size_t n = q->n;
+    int nth_sort = (int)MIN((size_t)max_threads, n / CFL_PARALLEL_GRAIN);
+    if (nth_sort <= 1) {
+        return cfl_sort_pair_queue(q, tmp);
+    }
+
+    GrB_Index or_src = 0, and_src = ~(GrB_Index)0;
+    GrB_Index or_dst = 0, and_dst = ~(GrB_Index)0;
+
+#pragma omp parallel for num_threads(nth_sort) reduction(| : or_src, or_dst)             \
+    reduction(& : and_src, and_dst)
+    for (size_t k = 0; k < n; k++) {
+        or_src |= q->v[k].src_node;
+        and_src &= q->v[k].src_node;
+        or_dst |= q->v[k].dst_node;
+        and_dst &= q->v[k].dst_node;
+    }
+
+    GrB_Index diff[2] = {or_dst ^ and_dst, or_src ^ and_src};
+    if (diff[0] == 0 && diff[1] == 0) {
+        return GrB_SUCCESS;
+    }
+
+    if (tmp->cap < n) {
+        GrB_Info info =
+            LAGraph_Realloc((void **)&tmp->v, n, tmp->cap, sizeof(CFL_VertexPair), NULL);
+        if (info != GrB_SUCCESS) {
+            return info;
+        }
+        tmp->cap = n;
+    }
+
+    size_t(*thread_hist)[RADIX_SIZE] = NULL;
+    size_t(*thread_offset)[RADIX_SIZE] = NULL;
+    GrB_Info info = LAGraph_Malloc((void **)&thread_hist, (size_t)nth_sort,
+                                   sizeof(*thread_hist), NULL);
+    if (info != GrB_SUCCESS) {
+        return info;
+    }
+    info = LAGraph_Malloc((void **)&thread_offset, (size_t)nth_sort,
+                          sizeof(*thread_offset), NULL);
+    if (info != GrB_SUCCESS) {
+        LAGraph_Free((void **)&thread_hist, NULL);
+        return info;
+    }
+
+    CFL_VertexPair *src = q->v;
+    CFL_VertexPair *dst = tmp->v;
+
+    for (int pass = 0; pass < 2; pass++) {
+        const bool sortBySrc = (pass == 1);
+        GrB_Index diff_bit = diff[pass];
+        if (diff_bit == 0) {
+            continue;
+        }
+
+        unsigned shifts[64 / RADIX_BITS + 1];
+        size_t num_shifts = 0;
+        for (unsigned sh = 0; sh < 64; sh += RADIX_BITS) {
+            if (((diff_bit >> sh) & (RADIX_SIZE - 1)) != 0) {
+                shifts[num_shifts++] = sh;
+            }
+        }
+        if (num_shifts == 0) {
+            continue;
+        }
+
+        for (size_t s = 0; s < num_shifts; s++) {
+            unsigned sh = shifts[s];
+
+#pragma omp parallel for num_threads(nth_sort)
+            for (int t = 0; t < nth_sort; t++) {
+                memset(thread_hist[t], 0, RADIX_SIZE * sizeof(size_t));
+                size_t start = (size_t)t * n / (size_t)nth_sort;
+                size_t end = (size_t)(t + 1) * n / (size_t)nth_sort;
+                for (size_t k = start; k < end; k++) {
+                    GrB_Index val = sortBySrc ? src[k].src_node : src[k].dst_node;
+                    thread_hist[t][(val >> sh) & (RADIX_SIZE - 1)]++;
+                }
+            }
+
+            size_t running_sum = 0;
+            for (unsigned b = 0; b < RADIX_SIZE; b++) {
+                for (int t = 0; t < nth_sort; t++) {
+                    thread_offset[t][b] = running_sum;
+                    running_sum += thread_hist[t][b];
+                }
+            }
+
+#pragma omp parallel for num_threads(nth_sort)
+            for (int t = 0; t < nth_sort; t++) {
+                size_t start = (size_t)t * n / (size_t)nth_sort;
+                size_t end = (size_t)(t + 1) * n / (size_t)nth_sort;
+                size_t local_pos[RADIX_SIZE];
+                memcpy(local_pos, thread_offset[t], RADIX_SIZE * sizeof(size_t));
+                for (size_t k = start; k < end; k++) {
+                    GrB_Index val = sortBySrc ? src[k].src_node : src[k].dst_node;
+                    unsigned b_idx = (val >> sh) & (RADIX_SIZE - 1);
+                    dst[local_pos[b_idx]++] = src[k];
+                }
+            }
+
+            CFL_VertexPair *temp = src;
+            src = dst;
+            dst = temp;
+        }
+    }
+
+    LAGraph_Free((void **)&thread_hist, NULL);
+    LAGraph_Free((void **)&thread_offset, NULL);
+
+    if (src != q->v) {
+        CFL_VertexPair *tmp_p = q->v;
+        size_t tmp_c = q->cap;
+
+        q->v = tmp->v;
+        q->cap = tmp->cap;
+
+        tmp->v = tmp_p;
+        tmp->cap = tmp_c;
+    }
+
+    return GrB_SUCCESS;
+}
+
 static GrB_Info cfl_frontier_init(CFL_Frontier *F, size_t symbols_amount) {
     memset(F, 0, sizeof(*F));
     GrB_Info info =
@@ -343,8 +554,9 @@ static GrB_Info cfl_frontier_init(CFL_Frontier *F, size_t symbols_amount) {
 }
 
 static void cfl_frontier_free(CFL_Frontier *F, size_t symbols_amount) {
-    if (!F)
+    if (!F) {
         return;
+    }
     if (F->q) {
         for (size_t a = 0; a < symbols_amount; a++) {
             LAGraph_Free((void **)&F->q[a].v, NULL);
@@ -355,15 +567,15 @@ static void cfl_frontier_free(CFL_Frontier *F, size_t symbols_amount) {
     memset(F, 0, sizeof(*F));
 }
 
-// Claims a pair (i, j) for symbol processing if not previously visited.
-static inline GrB_Info cfl_frontier_claim_pair(PathsView *fast_paths, int32_t A,
-                                               GrB_Index i, GrB_Index j, GrB_Index pos,
-                                               CFL_Frontier *F) {
-    PathsView *v = &fast_paths[A];
+// Direct single-threaded addition of a pair to the next frontier queue without TLS.
+static inline GrB_Info cfl_frontier_claim_pair_serial(const PathsView *fast_paths,
+                                                      int32_t A, GrB_Index i, GrB_Index j,
+                                                      GrB_Index pos, CFL_Frontier *F) {
+    const PathsView *v = &fast_paths[A];
     if (!v->open || pos >= v->nnz || !v->visited) {
         return GrB_INVALID_INDEX;
     }
-    if (cfl_bit_test_and_set(v->visited, pos)) {
+    if (cfl_bit_test_and_set_serial(v->visited, pos)) {
         return GrB_SUCCESS;
     }
 
@@ -372,6 +584,22 @@ static inline GrB_Info cfl_frontier_claim_pair(PathsView *fast_paths, int32_t A,
         F->active[F->active_count++] = A;
     }
     return cfl_pair_queue_push(queue, (CFL_VertexPair){i, j});
+}
+
+// Thread-safe addition of {A, i, j} into the thread's flat reusable TLS buffer.
+static inline GrB_Info cfl_frontier_claim_pair_tls(const PathsView *fast_paths, int32_t A,
+                                                   GrB_Index i, GrB_Index j,
+                                                   GrB_Index pos,
+                                                   ThreadLocalWorklist *my_tls) {
+    const PathsView *v = &fast_paths[A];
+    if (!v->open || pos >= v->nnz || !v->visited) {
+        return GrB_INVALID_INDEX;
+    }
+    if (cfl_bit_test_and_set_atomic(v->visited, pos)) {
+        return GrB_SUCCESS;
+    }
+
+    return cfl_flat_tls_push(my_tls, A, i, j);
 }
 
 // --- HyperCSR PathsView & CFL_RowPresence ---
@@ -780,49 +1008,63 @@ static void free_term_index(TermIndex *ti) {
     memset(ti, 0, sizeof(*ti));
 }
 
-// --- Output Edge Buffer & Matrix Assembly ---
+// --- Output Matrix Assembly ---
 
-static GrB_Info cfl_edge_append(CFL_EdgeBuffer *b, GrB_Index i, GrB_Index j) {
-    if (b->n == b->cap) {
-        size_t nc = cfl_grow_capacity(b->cap, b->n + 1);
-        if (nc < b->cap || nc > SIZE_MAX / sizeof(GrB_Index)) {
-            return GrB_OUT_OF_MEMORY;
-        }
-        GrB_Info info =
-            LAGraph_Realloc((void **)&b->rows, nc, b->cap, sizeof(GrB_Index), NULL);
-        if (info != GrB_SUCCESS) {
-            return info;
-        }
-        info = LAGraph_Realloc((void **)&b->cols, nc, b->cap, sizeof(GrB_Index), NULL);
-        if (info != GrB_SUCCESS) {
-            return info;
-        }
-        b->cap = nc;
-    }
-    b->rows[b->n] = i;
-    b->cols[b->n] = j;
-    b->n++;
-    return GrB_SUCCESS;
-}
-
-static GrB_Info cfl_build_edge_matrix(GrB_Matrix *out, GrB_Index n,
-                                      const CFL_EdgeBuffer *b) {
-    GrB_Info info;
-    bool *bool_values = NULL;
-    if (b->n == 0) {
+static GrB_Info cfl_build_edge_matrix_from_view(GrB_Matrix *out, GrB_Index n,
+                                                const PathsView *v) {
+    if (!v->open || !v->visited || v->nnz == 0) {
         return GrB_SUCCESS;
     }
 
-    info = LAGraph_Malloc((void **)&bool_values, b->n, sizeof(bool), NULL);
-    if (info != GrB_SUCCESS) {
-        return info;
+    GrB_Index total_edges = 0;
+    for (GrB_Index q = 0; q < v->nnz; q++) {
+        if (v->visited[q >> 6] & (UINT64_C(1) << (q & 63))) {
+            total_edges++;
+        }
     }
-    memset(bool_values, 1, b->n * sizeof(bool));
+    if (total_edges == 0) {
+        return GrB_SUCCESS;
+    }
+
+    GrB_Info info = GrB_SUCCESS;
+    GrB_Index *rows = NULL;
+    GrB_Index *cols = NULL;
+    bool *bool_values = NULL;
+
+    info = LAGraph_Malloc((void **)&rows, total_edges, sizeof(GrB_Index), NULL);
+    if (info != GrB_SUCCESS) {
+        goto build_cleanup;
+    }
+    info = LAGraph_Malloc((void **)&cols, total_edges, sizeof(GrB_Index), NULL);
+    if (info != GrB_SUCCESS) {
+        goto build_cleanup;
+    }
+    info = LAGraph_Malloc((void **)&bool_values, total_edges, sizeof(bool), NULL);
+    if (info != GrB_SUCCESS) {
+        goto build_cleanup;
+    }
+
+    GrB_Index edge_idx = 0;
+    for (GrB_Index h = 0; h < v->nvec; h++) {
+        GrB_Index row = v->Ah[h];
+        for (GrB_Index q = v->Ap[h]; q < v->Ap[h + 1]; q++) {
+            if (v->visited[q >> 6] & (UINT64_C(1) << (q & 63))) {
+                rows[edge_idx] = row;
+                cols[edge_idx] = v->Aj[q];
+                bool_values[edge_idx] = true;
+                edge_idx++;
+            }
+        }
+    }
 
     info = GrB_Matrix_new(out, GrB_BOOL, n, n);
     if (info == GrB_SUCCESS) {
-        info = GrB_Matrix_build_BOOL(*out, b->rows, b->cols, bool_values, b->n, GrB_LOR);
+        info = GrB_Matrix_build_BOOL(*out, rows, cols, bool_values, total_edges, GrB_LOR);
     }
+
+build_cleanup:
+    LAGraph_Free((void **)&rows, NULL);
+    LAGraph_Free((void **)&cols, NULL);
     LAGraph_Free((void **)&bool_values, NULL);
     return info;
 }
@@ -831,9 +1073,9 @@ static GrB_Info cfl_build_edge_matrix(GrB_Matrix *out, GrB_Index n,
 
 // Initializes the starting BFS frontier from either all non-diagonal entries of
 // R[start_nonterm] or the intersection with the explicit `pairs` mask.
-static GrB_Info cfl_seed_frontier(PathsView *fast_paths, size_t start_nonterm,
+static GrB_Info cfl_seed_frontier(const PathsView *fast_paths, size_t start_nonterm,
                                   GrB_Index n, GrB_Matrix pairs, CFL_Frontier *cur) {
-    PathsView *start_view = &fast_paths[start_nonterm];
+    const PathsView *start_view = &fast_paths[start_nonterm];
 
     if (pairs == NULL) {
         if (!start_view->open) {
@@ -846,7 +1088,7 @@ static GrB_Info cfl_seed_frontier(PathsView *fast_paths, size_t start_nonterm,
                 if (i == j) {
                     continue;
                 }
-                GrB_Info info = cfl_frontier_claim_pair(
+                GrB_Info info = cfl_frontier_claim_pair_serial(
                     fast_paths, (int32_t)start_nonterm, i, j, pos, cur);
                 if (info != GrB_SUCCESS) {
                     return info;
@@ -889,8 +1131,9 @@ static GrB_Info cfl_seed_frontier(PathsView *fast_paths, size_t start_nonterm,
         if (pair_vals[z] && pair_rows[z] < n && pair_cols[z] < n) {
             GrB_Index pos;
             if (paths_view_find_elem(start_view, pair_rows[z], pair_cols[z], &pos)) {
-                info = cfl_frontier_claim_pair(fast_paths, (int32_t)start_nonterm,
-                                               pair_rows[z], pair_cols[z], pos, cur);
+                info =
+                    cfl_frontier_claim_pair_serial(fast_paths, (int32_t)start_nonterm,
+                                                   pair_rows[z], pair_cols[z], pos, cur);
                 if (info != GrB_SUCCESS) {
                     goto seed_cleanup;
                 }
@@ -906,11 +1149,11 @@ seed_cleanup:
 }
 
 // Evaluates terminal rules A -> a for source group (A, i) against sorted
-// target columns `target_cols[0..m-1]`, recording matched graph edges.
-static GrB_Info cfl_process_terminal_rules(const TermIndex *term_idx,
-                                           const PathsView *adj_views, CFL_EdgeBuffer *eb,
-                                           int32_t A, GrB_Index i,
-                                           const GrB_Index *target_cols, size_t m) {
+// target columns `target_cols[0..m-1]`, marking matched graph edges in `adj_views`.
+static inline void cfl_process_terminal_rules(const TermIndex *term_idx,
+                                              const PathsView *adj_views, int32_t A,
+                                              GrB_Index i, const GrB_Index *target_cols,
+                                              size_t m, bool is_parallel) {
     size_t t_begin = term_idx->offset[A];
     size_t t_end = term_idx->offset[A + 1];
 
@@ -926,25 +1169,25 @@ static GrB_Info cfl_process_terminal_rules(const TermIndex *term_idx,
         size_t a_idx = 0;
         GrB_Index q = l_term;
         while (cfl_gallop_next_match(target_cols, m, &a_idx, v_term->Aj, h_term, &q)) {
-            GrB_Info info = cfl_edge_append(&eb[a_sym], i, target_cols[a_idx]);
-            if (info != GrB_SUCCESS) {
-                return info;
+            if (is_parallel) {
+                cfl_bit_test_and_set_atomic(v_term->visited, q);
+            } else {
+                cfl_bit_test_and_set_serial(v_term->visited, q);
             }
             a_idx++;
             q++;
         }
     }
-
-    return GrB_SUCCESS;
 }
 
 // Evaluates binary rules A -> B C for source group (A, i) against sorted
-// target columns `target_cols[0..m-1]`, claiming witness pairs into `next`.
-static GrB_Info cfl_process_binary_rules(const BinaryIndex *bin_idx,
-                                         const CFL_RowPresence *rp, PathsView *fast_paths,
-                                         int32_t A, GrB_Index i,
-                                         const GrB_Index *target_cols, size_t m,
-                                         CFL_Frontier *next) {
+// target columns `target_cols[0..m-1]`, claiming witness pairs either into the
+// thread-local buffer (is_parallel == true) or directly into `next` (false).
+static inline GrB_Info
+cfl_process_binary_rules(const BinaryIndex *bin_idx, const CFL_RowPresence *rp,
+                         const PathsView *fast_paths, int32_t A, GrB_Index i,
+                         const GrB_Index *target_cols, size_t m, bool is_parallel,
+                         ThreadLocalWorklist *my_tls, CFL_Frontier *next) {
     size_t r_begin = bin_idx->offset[A];
     size_t r_end = bin_idx->offset[A + 1];
     size_t r = r_begin;
@@ -957,7 +1200,7 @@ static GrB_Info cfl_process_binary_rules(const BinaryIndex *bin_idx,
         }
 
         if (row_presence_has(rp, B, i)) {
-            PathsView *v_b = &fast_paths[B];
+            const PathsView *v_b = &fast_paths[B];
             GrB_Index l_b, h_b;
 
             if (paths_view_find_row_range(v_b, i, &l_b, &h_b)) {
@@ -967,7 +1210,7 @@ static GrB_Info cfl_process_binary_rules(const BinaryIndex *bin_idx,
 
                     for (size_t sub_r = r; sub_r < r_b_end; sub_r++) {
                         int32_t C = bin_idx->rules[sub_r].C;
-                        PathsView *v_c = &fast_paths[C];
+                        const PathsView *v_c = &fast_paths[C];
                         GrB_Index l_c, h_c;
 
                         if (!paths_view_find_row_range(v_c, k, &l_c, &h_c)) {
@@ -978,8 +1221,12 @@ static GrB_Info cfl_process_binary_rules(const BinaryIndex *bin_idx,
                         GrB_Index q = l_c;
                         while (cfl_gallop_next_match(target_cols, m, &a_idx, v_c->Aj, h_c,
                                                      &q)) {
-                            GrB_Info info = cfl_frontier_claim_pair(
-                                fast_paths, C, k, target_cols[a_idx], q, next);
+                            GrB_Info info =
+                                is_parallel
+                                    ? cfl_frontier_claim_pair_tls(
+                                          fast_paths, C, k, target_cols[a_idx], q, my_tls)
+                                    : cfl_frontier_claim_pair_serial(
+                                          fast_paths, C, k, target_cols[a_idx], q, next);
                             if (info != GrB_SUCCESS) {
                                 return info;
                             }
@@ -991,7 +1238,10 @@ static GrB_Info cfl_process_binary_rules(const BinaryIndex *bin_idx,
 
                     if (hit_b) {
                         GrB_Info info =
-                            cfl_frontier_claim_pair(fast_paths, B, i, k, p_b, next);
+                            is_parallel ? cfl_frontier_claim_pair_tls(fast_paths, B, i, k,
+                                                                      p_b, my_tls)
+                                        : cfl_frontier_claim_pair_serial(fast_paths, B, i,
+                                                                         k, p_b, next);
                         if (info != GrB_SUCCESS) {
                             return info;
                         }
@@ -1003,6 +1253,41 @@ static GrB_Info cfl_process_binary_rules(const BinaryIndex *bin_idx,
     }
 
     return GrB_SUCCESS;
+}
+
+// Processes a single (A, i) group task across terminal and binary productions.
+static inline GrB_Info cfl_process_task(
+    const CFL_Task *task, const CFL_Frontier *cur, const PathsView *fast_paths,
+    const PathsView *adj_views, const CFL_RowPresence *rp, const BinaryIndex *bin_idx,
+    const TermIndex *term_idx, GrB_Index **target_cols_ptr, size_t *target_cap_ptr,
+    bool is_parallel, ThreadLocalWorklist *my_tls, CFL_Frontier *next) {
+    int32_t A = task->A;
+    GrB_Index i = task->i;
+    size_t m = task->count;
+
+    if (m > *target_cap_ptr) {
+        size_t ncap = cfl_grow_capacity(*target_cap_ptr, m);
+        if (ncap < *target_cap_ptr || ncap > SIZE_MAX / sizeof(GrB_Index)) {
+            return GrB_OUT_OF_MEMORY;
+        }
+        GrB_Info info = LAGraph_Realloc((void **)target_cols_ptr, ncap, *target_cap_ptr,
+                                        sizeof(GrB_Index), NULL);
+        if (info != GrB_SUCCESS) {
+            return info;
+        }
+        *target_cap_ptr = ncap;
+    }
+
+    GrB_Index *target_cols = *target_cols_ptr;
+    const CFL_VertexPair *src_pairs = &cur->q[A].v[task->start_offset];
+    for (size_t k = 0; k < m; k++) {
+        target_cols[k] = src_pairs[k].dst_node;
+    }
+
+    cfl_process_terminal_rules(term_idx, adj_views, A, i, target_cols, m, is_parallel);
+
+    return cfl_process_binary_rules(bin_idx, rp, fast_paths, A, i, target_cols, m,
+                                    is_parallel, my_tls, next);
 }
 
 // Core worklist algorithm performing BFS level processing, gallop-based joins,
@@ -1017,17 +1302,29 @@ static GrB_Info extract_edges_worklist(GrB_Matrix *edges, const GrB_Matrix *R,
     GrB_Info info = GrB_SUCCESS;
     PathsView *fast_paths = NULL;
     PathsView *adj_views = NULL;
-    CFL_EdgeBuffer *eb = NULL;
     CFL_RowPresence rp = {0};
     BinaryIndex bin_idx = {0};
     TermIndex term_idx = {0};
     CFL_Frontier cur = {0}, next = {0};
     CFL_PairQueue tmp_sort_queue = {0};
-    GrB_Index *target_cols_buffer = NULL;
-    size_t target_cols_cap = 0;
+    ThreadLocalWorklist *tls = NULL;
+    size_t *sym_counts = NULL;
+    size_t *sym_offsets = NULL;
+    size_t *tls_hist = NULL;
+    CFL_Task *tasks = NULL;
+    size_t task_cap = 0;
+
+    const size_t GRAIN = CFL_PARALLEL_GRAIN;
 
     if (!edges || !R || !adj_matrices || start_nonterm >= symbols_amount) {
         return GrB_NULL_POINTER;
+    }
+
+    int nthreads_outer = 1, nthreads_inner = 1;
+    LAGraph_GetNumThreads(&nthreads_outer, &nthreads_inner, NULL);
+    int num_threads = nthreads_outer * nthreads_inner;
+    if (num_threads < 1) {
+        num_threads = omp_get_max_threads();
     }
 
     info =
@@ -1039,7 +1336,16 @@ static GrB_Info extract_edges_worklist(GrB_Matrix *edges, const GrB_Matrix *R,
     if (info != GrB_SUCCESS) {
         goto cleanup;
     }
-    info = LAGraph_Calloc((void **)&eb, symbols_amount, sizeof(*eb), NULL);
+    info = LAGraph_Calloc((void **)&tls, (size_t)num_threads, sizeof(ThreadLocalWorklist),
+                          NULL);
+    if (info != GrB_SUCCESS) {
+        goto cleanup;
+    }
+    info = LAGraph_Malloc((void **)&sym_counts, symbols_amount, sizeof(size_t), NULL);
+    if (info != GrB_SUCCESS) {
+        goto cleanup;
+    }
+    info = LAGraph_Malloc((void **)&sym_offsets, symbols_amount, sizeof(size_t), NULL);
     if (info != GrB_SUCCESS) {
         goto cleanup;
     }
@@ -1075,7 +1381,7 @@ static GrB_Info extract_edges_worklist(GrB_Matrix *edges, const GrB_Matrix *R,
 
     for (size_t a = 0; a < symbols_amount; a++) {
         if (adj_matrices[a]) {
-            info = paths_view_open(&adj_views[a], adj_matrices[a], n, false);
+            info = paths_view_open(&adj_views[a], adj_matrices[a], n, true);
             if (info != GrB_SUCCESS) {
                 goto cleanup;
             }
@@ -1092,30 +1398,51 @@ static GrB_Info extract_edges_worklist(GrB_Matrix *edges, const GrB_Matrix *R,
         goto cleanup;
     }
 
+    if (cur.active_count > 0) {
+        info = cfl_sort_pair_queue(&cur.q[start_nonterm], &tmp_sort_queue);
+        if (info != GrB_SUCCESS) {
+            goto cleanup;
+        }
+    }
+
     // Level-by-level processing of the frontier (BFS loop)
     while (cur.active_count > 0) {
+        size_t task_count = 0;
+        size_t total_task_pairs = 0;
+        int err_info = GrB_SUCCESS;
+
+        // 1. Form independent work tasks grouped by (A, i)
         for (size_t a = 0; a < cur.active_count; a++) {
             int32_t A = cur.active[a];
             CFL_PairQueue *qa = &cur.q[A];
 
-            // A terminal claimed by a binary rule (X -> B t or X -> t C): it has no rules of
-            // its own, so its claimed pairs are edges of the graph and are emitted here.
+            // A terminal claimed by a binary rule (X -> B t or X -> t C): it has no rules
+            // of its own, so its claimed pairs are edges of the graph and are marked here.
             if (term_idx.offset[A] == term_idx.offset[A + 1] &&
                 bin_idx.offset[A] == bin_idx.offset[A + 1] && adj_views[A].open) {
-                for (size_t idx = 0; idx < qa->n; idx++) {
-                    info =
-                        cfl_edge_append(&eb[A], qa->v[idx].src_node, qa->v[idx].dst_node);
-                    if (info != GrB_SUCCESS) {
-                        goto cleanup;
+                PathsView *v_term = &adj_views[A];
+                if (v_term->visited) {
+                    int nth_term = (int)MIN((size_t)num_threads, qa->n / GRAIN);
+                    if (nth_term <= 1) {
+                        for (size_t idx = 0; idx < qa->n; idx++) {
+                            GrB_Index q;
+                            if (paths_view_find_elem(v_term, qa->v[idx].src_node,
+                                                     qa->v[idx].dst_node, &q)) {
+                                cfl_bit_test_and_set_serial(v_term->visited, q);
+                            }
+                        }
+                    } else {
+#pragma omp parallel for num_threads(nth_term)
+                        for (size_t idx = 0; idx < qa->n; idx++) {
+                            GrB_Index q;
+                            if (paths_view_find_elem(v_term, qa->v[idx].src_node,
+                                                     qa->v[idx].dst_node, &q)) {
+                                cfl_bit_test_and_set_atomic(v_term->visited, q);
+                            }
+                        }
                     }
                 }
-                qa->n = 0;
                 continue;
-            }
-
-            info = cfl_sort_pair_queue(qa, &tmp_sort_queue);
-            if (info != GrB_SUCCESS) {
-                goto cleanup;
             }
 
             for (size_t idx = 0; idx < qa->n;) {
@@ -1125,56 +1452,269 @@ static GrB_Info extract_edges_worklist(GrB_Matrix *edges, const GrB_Matrix *R,
                     end++;
                 }
 
-                size_t m = end - idx;
-                if (m > target_cols_cap) {
-                    size_t ncap = cfl_grow_capacity(target_cols_cap, m);
-                    if (ncap < target_cols_cap) {
+                if (task_count == task_cap) {
+                    size_t ncap = task_cap ? task_cap * 2 : 1024;
+                    if (ncap < task_cap || ncap > SIZE_MAX / sizeof(CFL_Task)) {
                         info = GrB_OUT_OF_MEMORY;
                         goto cleanup;
                     }
-                    info = LAGraph_Realloc((void **)&target_cols_buffer, ncap,
-                                           target_cols_cap, sizeof(GrB_Index), NULL);
+                    info = LAGraph_Realloc((void **)&tasks, ncap, task_cap,
+                                           sizeof(CFL_Task), NULL);
                     if (info != GrB_SUCCESS) {
                         goto cleanup;
                     }
-                    target_cols_cap = ncap;
+                    task_cap = ncap;
                 }
-
-                for (size_t k = 0; k < m; k++) {
-                    target_cols_buffer[k] = qa->v[idx + k].dst_node;
-                }
-
-                info = cfl_process_terminal_rules(&term_idx, adj_views, eb, A, i,
-                                                  target_cols_buffer, m);
-                if (info != GrB_SUCCESS) {
-                    goto cleanup;
-                }
-
-                info = cfl_process_binary_rules(&bin_idx, &rp, fast_paths, A, i,
-                                                target_cols_buffer, m, &next);
-                if (info != GrB_SUCCESS) {
-                    goto cleanup;
-                }
-
+                size_t m = end - idx;
+                tasks[task_count++] = (CFL_Task){A, i, idx, m};
+                total_task_pairs += m;
                 idx = end;
             }
-            qa->n = 0;
         }
 
+        // 2. Execute tasks via work-proportional OpenMP threads or zero-TLS serial path
+        int nth = (int)MIN((size_t)num_threads, total_task_pairs / GRAIN);
+
+        if (nth <= 1) {
+            GrB_Index *target_cols_buffer = NULL;
+            size_t target_cols_cap = 0;
+
+            for (size_t t = 0; t < task_count; t++) {
+                info = cfl_process_task(&tasks[t], &cur, fast_paths, adj_views, &rp,
+                                        &bin_idx, &term_idx, &target_cols_buffer,
+                                        &target_cols_cap, false, NULL, &next);
+                if (info != GrB_SUCCESS) {
+                    LAGraph_Free((void **)&target_cols_buffer, NULL);
+                    goto cleanup;
+                }
+            }
+            LAGraph_Free((void **)&target_cols_buffer, NULL);
+
+            for (size_t idx = 0; idx < next.active_count; idx++) {
+                int32_t A = next.active[idx];
+                info = cfl_sort_pair_queue(&next.q[A], &tmp_sort_queue);
+                if (info != GrB_SUCCESS) {
+                    goto cleanup;
+                }
+            }
+        } else {
+            for (int t = 0; t < nth; t++) {
+                tls[t].n = 0;
+            }
+
+#pragma omp parallel num_threads(nth)
+            {
+                int tid = omp_get_thread_num();
+                ThreadLocalWorklist *my_tls = &tls[tid];
+                GrB_Index *local_target_cols = NULL;
+                size_t local_target_cap = 0;
+
+#pragma omp for schedule(dynamic, 1)
+                for (size_t t = 0; t < task_count; t++) {
+                    if (__atomic_load_n(&err_info, __ATOMIC_RELAXED) != GrB_SUCCESS) {
+                        continue;
+                    }
+                    GrB_Info st = cfl_process_task(
+                        &tasks[t], &cur, fast_paths, adj_views, &rp, &bin_idx, &term_idx,
+                        &local_target_cols, &local_target_cap, true, my_tls, NULL);
+                    if (st != GrB_SUCCESS) {
+                        __atomic_store_n(&err_info, (int)st, __ATOMIC_RELAXED);
+                    }
+                }
+                LAGraph_Free((void **)&local_target_cols, NULL);
+            }
+
+            if (err_info != GrB_SUCCESS) {
+                info = (GrB_Info)err_info;
+                goto cleanup;
+            }
+
+            // 3. Merge flat TLS buffers into next.q via Counting Sort by symbol A
+            size_t total_generated = 0;
+            for (int t = 0; t < nth; t++) {
+                total_generated += tls[t].n;
+            }
+
+            next.active_count = 0;
+            if (total_generated > 0) {
+                int nth_count = (int)MIN((size_t)nth, total_generated / GRAIN);
+
+                if (nth_count <= 1) {
+                    memset(sym_counts, 0, symbols_amount * sizeof(size_t));
+                    for (int t = 0; t < nth; t++) {
+                        size_t cnt = tls[t].n;
+                        const CFL_FlatPair *v = tls[t].v;
+                        for (size_t k = 0; k < cnt; k++) {
+                            sym_counts[v[k].A]++;
+                        }
+                    }
+
+                    for (size_t A = 0; A < symbols_amount; A++) {
+                        size_t count = sym_counts[A];
+                        if (count > 0) {
+                            next.active[next.active_count++] = (int32_t)A;
+                            CFL_PairQueue *qA = &next.q[A];
+                            info = cfl_pair_queue_reserve(qA, count);
+                            if (info != GrB_SUCCESS) {
+                                goto cleanup;
+                            }
+                            qA->n = count;
+                            sym_offsets[A] = 0;
+                        }
+                    }
+
+                    for (int t = 0; t < nth; t++) {
+                        size_t cnt = tls[t].n;
+                        const CFL_FlatPair *v = tls[t].v;
+                        for (size_t k = 0; k < cnt; k++) {
+                            int32_t A = v[k].A;
+                            next.q[A].v[sym_offsets[A]++] =
+                                (CFL_VertexPair){v[k].src_node, v[k].dst_node};
+                        }
+                    }
+                } else {
+                    if (!tls_hist) {
+                        info = LAGraph_Malloc((void **)&tls_hist,
+                                              (size_t)num_threads * symbols_amount,
+                                              sizeof(size_t), NULL);
+                        if (info != GrB_SUCCESS) {
+                            goto cleanup;
+                        }
+                    }
+
+#pragma omp parallel for num_threads(nth_count) schedule(static, 1)
+                    for (int t = 0; t < nth; t++) {
+                        size_t *my_hist = &tls_hist[(size_t)t * symbols_amount];
+                        memset(my_hist, 0, symbols_amount * sizeof(size_t));
+                        size_t cnt = tls[t].n;
+                        const CFL_FlatPair *v = tls[t].v;
+                        for (size_t k = 0; k < cnt; k++) {
+                            my_hist[v[k].A]++;
+                        }
+                    }
+
+                    for (size_t A = 0; A < symbols_amount; A++) {
+                        size_t sum = 0;
+                        for (int t = 0; t < nth; t++) {
+                            size_t c = tls_hist[(size_t)t * symbols_amount + A];
+                            tls_hist[(size_t)t * symbols_amount + A] = sum;
+                            sum += c;
+                        }
+                        if (sum > 0) {
+                            next.active[next.active_count++] = (int32_t)A;
+                            CFL_PairQueue *qA = &next.q[A];
+                            info = cfl_pair_queue_reserve(qA, sum);
+                            if (info != GrB_SUCCESS) {
+                                goto cleanup;
+                            }
+                            qA->n = sum;
+                        }
+                    }
+
+#pragma omp parallel for num_threads(nth_count) schedule(static, 1)
+                    for (int t = 0; t < nth; t++) {
+                        size_t *my_off = &tls_hist[(size_t)t * symbols_amount];
+                        size_t cnt = tls[t].n;
+                        const CFL_FlatPair *v = tls[t].v;
+                        for (size_t k = 0; k < cnt; k++) {
+                            int32_t A = v[k].A;
+                            next.q[A].v[my_off[A]++] =
+                                (CFL_VertexPair){v[k].src_node, v[k].dst_node};
+                        }
+                    }
+                }
+
+                // 3a. Sort small symbol queues by (src_node, dst_node)
+                size_t small_pairs_total = 0;
+                size_t small_symbols_count = 0;
+                for (size_t idx = 0; idx < next.active_count; idx++) {
+                    size_t s = next.q[next.active[idx]].n;
+                    if (s < BIG_SYMBOL_THRESHOLD) {
+                        small_pairs_total += s;
+                        small_symbols_count++;
+                    }
+                }
+
+                int nth_3a = (int)MIN((size_t)num_threads, MIN(small_pairs_total / GRAIN,
+                                                               small_symbols_count));
+                if (nth_3a <= 1) {
+                    for (size_t idx = 0; idx < next.active_count; idx++) {
+                        int32_t A = next.active[idx];
+                        if (next.q[A].n < BIG_SYMBOL_THRESHOLD) {
+                            GrB_Info st =
+                                cfl_sort_pair_queue(&next.q[A], &tmp_sort_queue);
+                            if (st != GrB_SUCCESS) {
+                                err_info = (int)st;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+#pragma omp parallel num_threads(nth_3a)
+                    {
+                        CFL_PairQueue local_tmp_sort = {0};
+
+#pragma omp for schedule(dynamic, 1)
+                        for (size_t idx = 0; idx < next.active_count; idx++) {
+                            int32_t A = next.active[idx];
+                            if (next.q[A].n < BIG_SYMBOL_THRESHOLD) {
+                                if (__atomic_load_n(&err_info, __ATOMIC_RELAXED) !=
+                                    GrB_SUCCESS) {
+                                    continue;
+                                }
+                                GrB_Info st =
+                                    cfl_sort_pair_queue(&next.q[A], &local_tmp_sort);
+                                if (st != GrB_SUCCESS) {
+                                    __atomic_store_n(&err_info, (int)st,
+                                                     __ATOMIC_RELAXED);
+                                }
+                            }
+                        }
+                        LAGraph_Free((void **)&local_tmp_sort.v, NULL);
+                    }
+                }
+
+                // 3b. Sort large symbol queues using intra-symbol parallel radix sort
+                for (size_t idx = 0; idx < next.active_count; idx++) {
+                    int32_t A = next.active[idx];
+                    if (next.q[A].n >= BIG_SYMBOL_THRESHOLD) {
+                        if (err_info != GrB_SUCCESS) {
+                            break;
+                        }
+                        GrB_Info st = cfl_sort_pair_queue_parallel(
+                            &next.q[A], &tmp_sort_queue, num_threads);
+                        if (st != GrB_SUCCESS) {
+                            err_info = (int)st;
+                            break;
+                        }
+                    }
+                }
+
+                if (err_info != GrB_SUCCESS) {
+                    info = (GrB_Info)err_info;
+                    goto cleanup;
+                }
+            }
+        }
+
+        // Reset current frontier queues and advance to the next BFS level
+        for (size_t a = 0; a < cur.active_count; a++) {
+            cur.q[cur.active[a]].n = 0;
+        }
         cur.active_count = 0;
+
         CFL_Frontier t = cur;
         cur = next;
         next = t;
     }
 
-    // Assemble final output matrices
+    // Assemble final output matrices from adj_views visited bitmaps
     for (size_t a = 0; a < symbols_amount; a++) {
-        if (eb[a].n) {
-            info = cfl_build_edge_matrix(&edges[a], n, &eb[a]);
-            if (info != GrB_SUCCESS) {
-                goto cleanup;
-            }
-
+        info = cfl_build_edge_matrix_from_view(&edges[a], n, &adj_views[a]);
+        if (info != GrB_SUCCESS) {
+            goto cleanup;
+        }
+        if (edges[a] != NULL) {
             info = GrB_Matrix_wait(edges[a], GrB_MATERIALIZE);
             if (info != GrB_SUCCESS) {
                 goto cleanup;
@@ -1195,20 +1735,22 @@ cleanup:
         }
         LAGraph_Free((void **)&adj_views, NULL);
     }
-    if (eb) {
-        for (size_t a = 0; a < symbols_amount; a++) {
-            LAGraph_Free((void **)&eb[a].rows, NULL);
-            LAGraph_Free((void **)&eb[a].cols, NULL);
+    if (tls) {
+        for (int t = 0; t < num_threads; t++) {
+            LAGraph_Free((void **)&tls[t].v, NULL);
         }
-        LAGraph_Free((void **)&eb, NULL);
+        LAGraph_Free((void **)&tls, NULL);
     }
+    LAGraph_Free((void **)&sym_counts, NULL);
+    LAGraph_Free((void **)&sym_offsets, NULL);
+    LAGraph_Free((void **)&tls_hist, NULL);
+    LAGraph_Free((void **)&tasks, NULL);
     free_row_presence(&rp);
     free_binary_index(&bin_idx);
     free_term_index(&term_idx);
     cfl_frontier_free(&cur, symbols_amount);
     cfl_frontier_free(&next, symbols_amount);
     LAGraph_Free((void **)&tmp_sort_queue.v, NULL);
-    LAGraph_Free((void **)&target_cols_buffer, NULL);
 
     return info;
 }
@@ -1252,7 +1794,7 @@ static inline int32_t pat_role_id(const LAGraph_Pat_role *role, int64_t mask,
         }                                                                                \
     } while (0)
 
-// Main entry point for advanced Context-Free Language edge extraction.
+// Main entry point for parallel Context-Free Language edge extraction.
 GrB_Info LAGraph_CFL_extract_edges(GrB_Matrix *edges, const GrB_Matrix *reach_matrices,
                                    const GrB_Matrix *adj_matrices, size_t symbols_amount,
                                    const LAGraph_rule_EWCNF *rules, size_t rules_count,
