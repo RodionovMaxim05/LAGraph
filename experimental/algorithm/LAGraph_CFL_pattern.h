@@ -45,8 +45,9 @@ typedef struct {
     GrB_Matrix matrix;       // Cached result matrix
 
     // Fields for incremental updates
-    GrB_Matrix cay_delta;    // Cayley graph delta matrix computed in the current iteration (Cay(ΔS))
-    GrB_Index delta_nvals;   // Number of non-zero elements in ΔS
+    GrB_Matrix
+        cay_delta; // Cayley graph delta matrix computed in the current iteration (Cay(ΔS))
+    GrB_Index delta_nvals; // Number of non-zero elements in ΔS
 } pat_rule_cache_slot;
 
 // Cache slot for state permutation matrices
@@ -58,15 +59,15 @@ typedef struct {
 
 // Optimization context structure for indexed pattern
 typedef struct Pat_Context {
-    GrB_Matrix *P_el;           // Array of permutation matrices for group elements
-    GrB_Matrix I_R;             // Identity matrix of size R
-    GrB_Matrix I_np;            // Identity matrix of size np
-    GrB_Matrix I_N;             // Identity matrix of size N
-    GrB_Matrix Pbig;            // Combined big permutation matrix
-    GrB_Index N;                // Group size (2^k)
-    GrB_Index R;                // Number of automaton states
-    GrB_Index np;               // Block dimension (n * R)
-    LAGraph_Pat_group group;    // Group operation type (for example, XOR)
+    GrB_Matrix *P_el;        // Array of permutation matrices for group elements
+    GrB_Matrix I_R;          // Identity matrix of size R
+    GrB_Matrix I_np;         // Identity matrix of size np
+    GrB_Matrix I_N;          // Identity matrix of size N
+    GrB_Matrix Pbig;         // Combined big permutation matrix
+    GrB_Index N;             // Group size (2^k)
+    GrB_Index R;             // Number of automaton states
+    GrB_Index np;            // Block dimension (n * R)
+    LAGraph_Pat_group group; // Group operation type (for example, XOR)
 
     // Caches
     pat_fold_cache_entry *fold_cache;
@@ -95,7 +96,7 @@ typedef struct Pat_Context {
 // Returns:
 //   GrB_Info GraphBLAS execution status.
 GrB_Info CFL_Pat_context_init(Pat_Context *ctx, GrB_Index N, GrB_Index R, GrB_Index np,
-                             LAGraph_Pat_group g);
+                              LAGraph_Pat_group g);
 
 // Frees resources associated with the pattern optimization context.
 //
@@ -123,8 +124,8 @@ void CFL_Pat_context_free(Pat_Context *ctx);
 // Returns:
 //   GrB_Info GraphBLAS execution status.
 GrB_Info CFL_Pat_matrix_mxm(CFL_Matrix *output, CFL_Matrix *first, CFL_Matrix *second,
-                           bool accum, bool swap, int8_t optimizations,
-                           const LAGraph_rule_Pat *pat, const Pat_Context *ctx);
+                            bool accum, bool swap, int8_t optimizations,
+                            const LAGraph_rule_Pat *pat, const Pat_Context *ctx);
 
 // Applies epsilon rules for pattern.
 //
@@ -139,7 +140,7 @@ GrB_Info CFL_Pat_matrix_mxm(CFL_Matrix *output, CFL_Matrix *first, CFL_Matrix *s
 // Returns:
 //   GrB_Info GraphBLAS execution status.
 GrB_Info CFL_Pat_eps(CFL_Matrix *delta_S, const LAGraph_rule_Pat *pat, GrB_Index n,
-                    int8_t optimizations);
+                     int8_t optimizations);
 
 // Computes the total span of symbols for a specific rule role.
 //
@@ -175,7 +176,7 @@ GrB_Info CFL_Pat_check(const LAGraph_rule_Pat *pat, size_t symbols_amount, char 
 // Returns:
 //   GrB_Info GraphBLAS execution status.
 GrB_Info CFL_Pat_shape(const LAGraph_Pat_pattern *pat, GrB_Index n, GrB_Index *nrows,
-                          GrB_Index *ncols);
+                       GrB_Index *ncols);
 
 // Splits a large pattern matrix into individual matrix blocks (n x n).
 //
@@ -189,6 +190,6 @@ GrB_Info CFL_Pat_shape(const LAGraph_Pat_pattern *pat, GrB_Index n, GrB_Index *n
 // Returns:
 //   GrB_Info GraphBLAS execution status.
 GrB_Info CFL_Pat_split(GrB_Matrix *outputs, CFL_Matrix *matrix,
-                      const LAGraph_Pat_pattern *pat, GrB_Index n, int8_t optimizations);
+                       const LAGraph_Pat_pattern *pat, GrB_Index n, int8_t optimizations);
 
 #endif // LAGRAPH_CFL_PATTERN_H
