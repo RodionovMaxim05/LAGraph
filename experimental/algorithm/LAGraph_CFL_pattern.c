@@ -7,7 +7,7 @@
 #include <LAGraphX.h>
 
 #ifndef OPT_BLOCK
-    #define OPT_BLOCK (1 << 3)
+#define OPT_BLOCK (1 << 3)
 #endif
 
 #define OPT_PAT (1 << 4) // requires OPT_BLOCK
@@ -117,8 +117,8 @@ done:
 // Group law operations
 //------------------------------------------------------------------------------
 
-static inline GrB_Index pat_inv(LAGraph_Pat_group g, GrB_Index N, GrB_Index j, 
-                               GrB_Index el) {
+static inline GrB_Index pat_inv(LAGraph_Pat_group g, GrB_Index N, GrB_Index j,
+                                GrB_Index el) {
     if (g == LAGraph_PAT_GROUP_XOR) {
         return j ^ el;
     }
@@ -145,7 +145,7 @@ typedef enum {
 } lift_mode;
 
 static GrB_Info pat_lift(GrB_Matrix *out, GrB_Matrix in, GrB_Index n, uint32_t R,
-                        const LAGraph_Pat_state_map *T, lift_mode mode) {
+                         const LAGraph_Pat_state_map *T, lift_mode mode) {
     GrB_Info info = GrB_SUCCESS;
     pat_tup src = {0}, dst = {0};
     GrB_Index nr, nc, np = n * R, count, d = 0;
@@ -156,9 +156,9 @@ static GrB_Info pat_lift(GrB_Matrix *out, GrB_Matrix in, GrB_Index n, uint32_t R
     bool vert = nr > nc;
     if (n == 0 || nr % n != 0 || nc % n != 0 || (nr != n && nc != n)) {
         PAT_FAIL(GrB_DIMENSION_MISMATCH,
-                "plain operand %lux%lu is not a stack of %lux%lu blocks",
-                (unsigned long)nr, (unsigned long)nc, (unsigned long)n,
-                (unsigned long)n);
+                 "plain operand %lux%lu is not a stack of %lux%lu blocks",
+                 (unsigned long)nr, (unsigned long)nc, (unsigned long)n,
+                 (unsigned long)n);
     }
     count = (vert ? nr : nc) / n;
 
@@ -184,29 +184,30 @@ static GrB_Info pat_lift(GrB_Matrix *out, GrB_Matrix in, GrB_Index n, uint32_t R
 
             if (lr >= np || lc >= np) {
                 fprintf(stderr,
-                        "pat_lift OOB: lr=%lu lc=%lu np=%lu (qr=%lu qc=%lu x=%lu y=%lu blk=%lu)\n",
+                        "pat_lift OOB: lr=%lu lc=%lu np=%lu (qr=%lu qc=%lu x=%lu y=%lu "
+                        "blk=%lu)\n",
                         (unsigned long)lr, (unsigned long)lc, (unsigned long)np,
                         (unsigned long)qr, (unsigned long)qc, (unsigned long)x,
                         (unsigned long)y, (unsigned long)blk);
             }
 
             switch (mode) {
-                case LIFT_HORIZ:
-                    dst.r[d] = lr;
-                    dst.c[d] = blk * np + lc;
-                    break;
-                case LIFT_VERT:
-                    dst.r[d] = blk * np + lr;
-                    dst.c[d] = lc;
-                    break;
-                case LIFT_SUM:
-                    dst.r[d] = lr;
-                    dst.c[d] = lc;
-                    break;
-                default:
-                    dst.r[d] = blk * np + lr;
-                    dst.c[d] = blk * np + lc;
-                    break;
+            case LIFT_HORIZ:
+                dst.r[d] = lr;
+                dst.c[d] = blk * np + lc;
+                break;
+            case LIFT_VERT:
+                dst.r[d] = blk * np + lr;
+                dst.c[d] = lc;
+                break;
+            case LIFT_SUM:
+                dst.r[d] = lr;
+                dst.c[d] = lc;
+                break;
+            default:
+                dst.r[d] = blk * np + lr;
+                dst.c[d] = blk * np + lc;
+                break;
             }
             d++;
         }
@@ -214,18 +215,18 @@ static GrB_Info pat_lift(GrB_Matrix *out, GrB_Matrix in, GrB_Index n, uint32_t R
     dst.n = d;
 
     switch (mode) {
-        case LIFT_HORIZ:
-            PAT_TRY(tup_to_matrix(out, &dst, np, count * np));
-            break;
-        case LIFT_VERT:
-            PAT_TRY(tup_to_matrix(out, &dst, count * np, np));
-            break;
-        case LIFT_SUM:
-            PAT_TRY(tup_to_matrix(out, &dst, np, np));
-            break;
-        default:
-            PAT_TRY(tup_to_matrix(out, &dst, count * np, count * np));
-            break;
+    case LIFT_HORIZ:
+        PAT_TRY(tup_to_matrix(out, &dst, np, count * np));
+        break;
+    case LIFT_VERT:
+        PAT_TRY(tup_to_matrix(out, &dst, count * np, np));
+        break;
+    case LIFT_SUM:
+        PAT_TRY(tup_to_matrix(out, &dst, np, np));
+        break;
+    default:
+        PAT_TRY(tup_to_matrix(out, &dst, count * np, count * np));
+        break;
     }
 
 done:
@@ -285,7 +286,7 @@ done:
 }
 
 static GrB_Info pat_S_cayley(GrB_Matrix *out, GrB_Matrix S, GrB_Index np, GrB_Index N,
-                            LAGraph_Pat_group g) {
+                             LAGraph_Pat_group g) {
     GrB_Info info = GrB_SUCCESS;
     pat_tup t = {0}, o = {0};
     *out = NULL;
@@ -310,7 +311,7 @@ done:
 }
 
 static GrB_Info pat_make_fold_selector(GrB_Matrix *F, GrB_Index n, GrB_Index c,
-                                      bool vert) {
+                                       bool vert) {
     GrB_Info info = GrB_SUCCESS;
     GrB_Index nz = c * n;
     GrB_Index *r = NULL, *col = NULL;
@@ -351,7 +352,7 @@ done:
 }
 
 static GrB_Info pat_fold_stack(GrB_Matrix *out, GrB_Matrix in, GrB_Index n,
-                              const Pat_Context *ctx) {
+                               const Pat_Context *ctx) {
     GrB_Info info = GrB_SUCCESS;
     GrB_Index nr, nc;
     PAT_TRY(GrB_Matrix_nrows(&nr, in));
@@ -387,8 +388,8 @@ static GrB_Info pat_fold_stack(GrB_Matrix *out, GrB_Matrix in, GrB_Index n,
             // Expand cache capacity if necessary
             if (m_ctx->fold_cache_count >= m_ctx->fold_cache_cap) {
                 size_t new_cap = m_ctx->fold_cache_cap ? m_ctx->fold_cache_cap * 2 : 4;
-                pat_fold_cache_entry *p = realloc(m_ctx->fold_cache,
-                                                 new_cap * sizeof(pat_fold_cache_entry));
+                pat_fold_cache_entry *p =
+                    realloc(m_ctx->fold_cache, new_cap * sizeof(pat_fold_cache_entry));
                 if (p == NULL) {
                     GrB_free(&new_F);
                     PAT_FAIL(GrB_OUT_OF_MEMORY, "pat_fold_stack: out of memory");
@@ -396,7 +397,8 @@ static GrB_Info pat_fold_stack(GrB_Matrix *out, GrB_Matrix in, GrB_Index n,
                 m_ctx->fold_cache = p;
                 m_ctx->fold_cache_cap = new_cap;
             }
-            m_ctx->fold_cache[m_ctx->fold_cache_count++] = (pat_fold_cache_entry){n, c, vert, new_F};
+            m_ctx->fold_cache[m_ctx->fold_cache_count++] =
+                (pat_fold_cache_entry){n, c, vert, new_F};
         }
         F = new_F;
     }
@@ -411,10 +413,11 @@ done:
     return info;
 }
 
-static GrB_Info pat_make_T_matrix(GrB_Matrix *T_out, const LAGraph_Pat_state_map *T, uint32_t R);
+static GrB_Info pat_make_T_matrix(GrB_Matrix *T_out, const LAGraph_Pat_state_map *T,
+                                  uint32_t R);
 
 static GrB_Info pat_S_perm_fast(GrB_Matrix *out, GrB_Matrix S, const Pat_Context *ctx,
-                               GrB_Index el, const Matrix *owner, bool *keep) {
+                                GrB_Index el, const Matrix *owner, bool *keep) {
     GrB_Info info = GrB_SUCCESS;
     *keep = false;
     GrB_Index nv = 0;
@@ -446,8 +449,7 @@ done:
     return info;
 }
 
-static GrB_Info pat_S_cayley_fast(GrB_Matrix *out, GrB_Matrix S,
-                                 const Pat_Context *ctx) {
+static GrB_Info pat_S_cayley_fast(GrB_Matrix *out, GrB_Matrix S, const Pat_Context *ctx) {
     GrB_Info info = GrB_SUCCESS;
     GrB_Matrix K = NULL;
     GrB_Index N = ctx->N, np = ctx->np;
@@ -455,8 +457,8 @@ static GrB_Info pat_S_cayley_fast(GrB_Matrix *out, GrB_Matrix S,
 
     // 1. K = I_N (x) S of size (N * np) x (N * N * np)
     PAT_TRY(GrB_Matrix_new(&K, GrB_BOOL, N * np, N * N * np));
-    PAT_TRY(GrB_kronecker(K, GrB_NULL, GrB_NULL, GxB_ANY_PAIR_BOOL, ctx->I_N, S,
-                         GrB_NULL));
+    PAT_TRY(
+        GrB_kronecker(K, GrB_NULL, GrB_NULL, GxB_ANY_PAIR_BOOL, ctx->I_N, S, GrB_NULL));
 
     // 2. out = K * Pbig of size (N * np) x (N * np)
     PAT_TRY(pat_mxm(out, K, ctx->Pbig));
@@ -467,7 +469,7 @@ done:
 }
 
 static GrB_Info pat_repeat_diag(GrB_Matrix *out, GrB_Matrix in, GrB_Index times,
-                               const Pat_Context *ctx) {
+                                const Pat_Context *ctx) {
     GrB_Info info = GrB_SUCCESS;
     GrB_Index nrows, ncols;
     *out = NULL;
@@ -482,14 +484,14 @@ static GrB_Info pat_repeat_diag(GrB_Matrix *out, GrB_Matrix in, GrB_Index times,
 
     PAT_TRY(GrB_Matrix_new(out, GrB_BOOL, nrows * times, ncols * times));
     PAT_TRY(GrB_kronecker(*out, GrB_NULL, GrB_NULL, GxB_ANY_PAIR_BOOL, ctx->I_N, in,
-                         GrB_NULL));
+                          GrB_NULL));
 done:
     return info;
 }
 
 static GrB_Info pat_lift_fast(GrB_Matrix *out, GrB_Matrix in, const Pat_Context *ctx,
-                            GrB_Index n, uint32_t R, const LAGraph_Pat_state_map *T,
-                            lift_mode mode) {
+                              GrB_Index n, uint32_t R, const LAGraph_Pat_state_map *T,
+                              lift_mode mode) {
     GrB_Info info = GrB_SUCCESS;
     *out = NULL;
 
@@ -541,16 +543,16 @@ static GrB_Info pat_lift_fast(GrB_Matrix *out, GrB_Matrix in, const Pat_Context 
                 GrB_free(&T_local);
             }
             PAT_FAIL(GrB_DIMENSION_MISMATCH,
-                    "LIFT_SUM dimension mismatch: got %lux%lu, expected %lux%lu",
-                    (unsigned long)out_rows, (unsigned long)out_cols,
-                    (unsigned long)expected_np, (unsigned long)expected_np);
+                     "LIFT_SUM dimension mismatch: got %lux%lu, expected %lux%lu",
+                     (unsigned long)out_rows, (unsigned long)out_cols,
+                     (unsigned long)expected_np, (unsigned long)expected_np);
         }
 
         PAT_TRY(GrB_Matrix_new(out, GrB_BOOL, out_rows, out_cols));
         PAT_TRY(GrB_kronecker(*out, GrB_NULL, GrB_NULL, GxB_ANY_PAIR_BOOL, T_local, X,
-                             GrB_NULL));
+                              GrB_NULL));
 
-done:
+    done:
         GrB_free(&X);
         if (free_T) {
             GrB_free(&T_local);
@@ -565,7 +567,7 @@ done:
 }
 
 static GrB_Info pat_S_perm(GrB_Matrix *out, GrB_Matrix S, GrB_Index np, GrB_Index N,
-                          LAGraph_Pat_group g, GrB_Index el) {
+                           LAGraph_Pat_group g, GrB_Index el) {
     GrB_Info info = GrB_SUCCESS;
     pat_tup t = {0};
     *out = NULL;
@@ -581,7 +583,7 @@ done:
 }
 
 static GrB_Info pat_grid_to_stack(GrB_Matrix *out, GrB_Matrix P, GrB_Index np,
-                                 GrB_Index rb, GrB_Index cb) {
+                                  GrB_Index rb, GrB_Index cb) {
     GrB_Info info = GrB_SUCCESS;
     pat_tup t = {0}, o = {0};
     GrB_Index num_blocks = rb * cb;
@@ -640,13 +642,15 @@ typedef struct {
 static int compare_pairs_c(const void *a, const void *b) {
     const pat_pair *pa = (const pat_pair *)a;
     const pat_pair *pb = (const pat_pair *)b;
-    if (pa->c < pb->c) return -1;
-    if (pa->c > pb->c) return 1;
+    if (pa->c < pb->c)
+        return -1;
+    if (pa->c > pb->c)
+        return 1;
     return 0;
 }
 
 static GrB_Info pat_grid_fold_groups(GrB_Matrix *out, GrB_Matrix E, GrB_Index np,
-                                    GrB_Index group, GrB_Index groups) {
+                                     GrB_Index group, GrB_Index groups) {
     GrB_Info info = GrB_SUCCESS;
     pat_tup t = {0}, o = {0};
     GrB_Index *cnt = NULL, *starts = NULL, *curr_pos = NULL;
@@ -699,7 +703,8 @@ static GrB_Info pat_grid_fold_groups(GrB_Matrix *out, GrB_Matrix E, GrB_Index np
 
     for (GrB_Index rr = 0; rr < np; rr++) {
         GrB_Index count = cnt[rr];
-        if (count == 0) continue;
+        if (count == 0)
+            continue;
 
         pat_pair *row_slice = pairs + starts[rr];
         if (count > 1) {
@@ -758,8 +763,8 @@ static void pat_operand_free(pat_operand *op) {
     op->M = NULL;
 }
 
-static GrB_Matrix cache_get(const Pat_Context *ctx, const void *key,
-                            const Matrix *owner, GrB_Index nv) {
+static GrB_Matrix cache_get(const Pat_Context *ctx, const void *key, const Matrix *owner,
+                            GrB_Index nv) {
     if (!ctx || !key || !owner) {
         return NULL;
     }
@@ -772,8 +777,8 @@ static GrB_Matrix cache_get(const Pat_Context *ctx, const void *key,
     return NULL;
 }
 
-static bool cache_put(const Pat_Context *ctx, const void *key,
-                      const Matrix *owner, GrB_Index nv, GrB_Matrix M) {
+static bool cache_put(const Pat_Context *ctx, const void *key, const Matrix *owner,
+                      GrB_Index nv, GrB_Matrix M) {
     if (!ctx || !key || !owner) {
         return false;
     }
@@ -862,8 +867,8 @@ static GrB_Info k_scale(GrB_Matrix *res, const pat_args *a) {
     GrB_Matrix L = NULL;
     bool keep = false;
 
-    PAT_TRY(get_lift(&L, &keep, a->ownerA, a->pat, a->A, a->n, a->R, NULL, LIFT_SUM,
-                    a->ctx));
+    PAT_TRY(
+        get_lift(&L, &keep, a->ownerA, a->pat, a->A, a->n, a->R, NULL, LIFT_SUM, a->ctx));
     PAT_TRY(pat_mxm(res, L, a->B));
 
 done:
@@ -881,10 +886,10 @@ static GrB_Info k_right(GrB_Matrix *res, const pat_args *a) {
     PAT_TRY(stack_count(a->B, a->n, &cnt));
     if (cnt != a->k) {
         PAT_FAIL(GrB_DIMENSION_MISMATCH, "RIGHT: B has %lu blocks, descriptor says %u",
-                (unsigned long)cnt, a->k);
+                 (unsigned long)cnt, a->k);
     }
     PAT_TRY(get_lift(&Bl, &keep, a->ownerB, a->pat, a->B, a->n, a->R, NULL, LIFT_HORIZ,
-                    a->ctx));
+                     a->ctx));
     PAT_TRY(pat_S_vert(&Sv, a->A, a->np, a->N));
     PAT_TRY(pat_mxm(&P, Sv, Bl));
     PAT_TRY(pat_grid_to_stack(res, P, a->np, a->N, a->k));
@@ -906,10 +911,10 @@ static GrB_Info k_left(GrB_Matrix *res, const pat_args *a) {
     PAT_TRY(stack_count(a->A, a->n, &cnt));
     if (cnt != a->k) {
         PAT_FAIL(GrB_DIMENSION_MISMATCH, "LEFT: A has %lu blocks, descriptor says %u",
-                (unsigned long)cnt, a->k);
+                 (unsigned long)cnt, a->k);
     }
     PAT_TRY(get_lift(&Ad, &keep, a->ownerA, a->pat, a->A, a->n, a->R, NULL, LIFT_DIAG,
-                    a->ctx));
+                     a->ctx));
     PAT_TRY(pat_mxm(res, Ad, a->B));
 done:
     if (!keep) {
@@ -990,7 +995,7 @@ static GrB_Info k_conv_all(GrB_Matrix *res, const pat_args *a) {
                     incremental_success = true;
                 } else {
                     PAT_TRY(GrB_eWiseAdd(slot->matrix, GrB_NULL, GrB_NULL, GrB_LOR,
-                            slot->matrix, slot->cay_delta, GrB_NULL));
+                                         slot->matrix, slot->cay_delta, GrB_NULL));
 
                     slot->owner_nvals = ownerB_nv;
 
@@ -1043,14 +1048,14 @@ static GrB_Info k_conv_el(GrB_Matrix *res, const pat_args *a) {
     bool keep_L = false, keep_Sp = false;
 
     PAT_TRY(get_lift(&L, &keep_L, a->ownerA, a->pat, a->A, a->n, a->R, a->pat->state,
-                    LIFT_SUM, a->ctx));
+                     LIFT_SUM, a->ctx));
 
     if (a->ctx != NULL) {
         PAT_TRY(pat_S_perm_fast(&Sp, a->B, a->ctx, (GrB_Index)a->pat->element, a->ownerB,
-                               &keep_Sp));
+                                &keep_Sp));
     } else {
         PAT_TRY(pat_S_perm(&Sp, a->B, a->np, a->N, a->pat->group,
-                          (GrB_Index)a->pat->element));
+                           (GrB_Index)a->pat->element));
         keep_Sp = false;
     }
 
@@ -1072,8 +1077,8 @@ static GrB_Info k_project(GrB_Matrix *res, const pat_args *a, GrB_Index n_plain)
     int64_t off = (int64_t)a->pat->block_symbol - a->pat->role[1].base;
     int64_t pattern_span = (int64_t)a->pat->masks * a->pat->states * a->pat->states;
     if (off < 0 || off >= pattern_span) {
-        PAT_FAIL(GrB_INDEX_OUT_OF_BOUNDS,
-                "PROJECT: block symbol %d is outside S pattern", a->pat->block_symbol);
+        PAT_FAIL(GrB_INDEX_OUT_OF_BOUNDS, "PROJECT: block symbol %d is outside S pattern",
+                 a->pat->block_symbol);
     }
     GrB_Index m = (GrB_Index)(off / ((int64_t)a->pat->states * a->pat->states));
     GrB_Index qoff = (GrB_Index)(off % ((int64_t)a->pat->states * a->pat->states));
@@ -1083,7 +1088,7 @@ static GrB_Info k_project(GrB_Matrix *res, const pat_args *a, GrB_Index n_plain)
     GrB_Index J[2] = {m * np + qc * n_plain, m * np + qc * n_plain + n_plain - 1};
     PAT_TRY(GrB_Matrix_new(&blk, GrB_BOOL, n_plain, n_plain));
     PAT_TRY(GrB_Matrix_extract(blk, GrB_NULL, GrB_NULL, a->A, I, GxB_RANGE, J, GxB_RANGE,
-                              GrB_NULL));
+                               GrB_NULL));
     PAT_TRY(pat_mxm(res, blk, a->B));
 done:
     GrB_free(&blk);
@@ -1095,8 +1100,8 @@ done:
 //------------------------------------------------------------------------------
 
 GrB_Info CFL_Pat_matrix_mxm(Matrix *output, Matrix *first, Matrix *second, bool accum,
-                       bool swap, int8_t optimizations, const LAGraph_rule_Pat *pat,
-                       const Pat_Context *ctx) {
+                            bool swap, int8_t optimizations, const LAGraph_rule_Pat *pat,
+                            const Pat_Context *ctx) {
     GrB_Info info = GrB_SUCCESS;
     pat_operand of = {0}, os = {0};
     GrB_Matrix res = NULL;
@@ -1136,51 +1141,51 @@ GrB_Info CFL_Pat_matrix_mxm(Matrix *output, Matrix *first, Matrix *second, bool 
     Matrix *Aop = swap ? second : first;
     Matrix *Bop = swap ? first : second;
     switch (pat->kind) {
-        case LAGraph_PAT_SCALE:
-        case LAGraph_PAT_CONV:
-            a.np = Bop->nrows; // prod_B is S
-            break;
-        case LAGraph_PAT_RIGHT:
-        case LAGraph_PAT_PROJECT:
-            a.np = Aop->nrows; // prod_A is S
-            break;
-        case LAGraph_PAT_LEFT:
-            a.np = Bop->ncols; // prod_B is (N*k*np) x np
-            break;
-        default:
-            PAT_FAIL(GrB_INVALID_VALUE, "kind %d is not a binary rule", (int)pat->kind);
+    case LAGraph_PAT_SCALE:
+    case LAGraph_PAT_CONV:
+        a.np = Bop->nrows; // prod_B is S
+        break;
+    case LAGraph_PAT_RIGHT:
+    case LAGraph_PAT_PROJECT:
+        a.np = Aop->nrows; // prod_A is S
+        break;
+    case LAGraph_PAT_LEFT:
+        a.np = Bop->ncols; // prod_B is (N*k*np) x np
+        break;
+    default:
+        PAT_FAIL(GrB_INVALID_VALUE, "kind %d is not a binary rule", (int)pat->kind);
     }
     if (a.R == 0 || a.N == 0 || a.np % a.R != 0) {
         PAT_FAIL(GrB_DIMENSION_MISMATCH, "bad descriptor/operand sizes (np=%lu, R=%u)",
-                (unsigned long)a.np, a.R);
+                 (unsigned long)a.np, a.R);
     }
     a.n = a.np / a.R;
 
     switch (pat->kind) {
-        case LAGraph_PAT_SCALE:
-            PAT_TRY(k_scale(&res, &a));
-            break;
-        case LAGraph_PAT_RIGHT:
-            PAT_TRY(k_right(&res, &a));
-            break;
-        case LAGraph_PAT_LEFT:
-            PAT_TRY(k_left(&res, &a));
-            break;
-        case LAGraph_PAT_CONV:
-            if (pat->element == LAGraph_PAT_ALL_ELEMENTS) {
-                PAT_TRY(k_conv_all(&res, &a));
-            } else {
-                PAT_TRY(k_conv_el(&res, &a));
-            }
-            break;
-        case LAGraph_PAT_PROJECT: {
-            GrB_Index ncB;
-            PAT_TRY(GrB_Matrix_ncols(&ncB, a.B));
-            PAT_TRY(k_project(&res, &a, ncB));
-            break;
+    case LAGraph_PAT_SCALE:
+        PAT_TRY(k_scale(&res, &a));
+        break;
+    case LAGraph_PAT_RIGHT:
+        PAT_TRY(k_right(&res, &a));
+        break;
+    case LAGraph_PAT_LEFT:
+        PAT_TRY(k_left(&res, &a));
+        break;
+    case LAGraph_PAT_CONV:
+        if (pat->element == LAGraph_PAT_ALL_ELEMENTS) {
+            PAT_TRY(k_conv_all(&res, &a));
+        } else {
+            PAT_TRY(k_conv_el(&res, &a));
         }
-        default:
-            PAT_FAIL(GrB_INVALID_VALUE, "unsupported kind");
+        break;
+    case LAGraph_PAT_PROJECT: {
+        GrB_Index ncB;
+        PAT_TRY(GrB_Matrix_ncols(&ncB, a.B));
+        PAT_TRY(k_project(&res, &a, ncB));
+        break;
+    }
+    default:
+        PAT_FAIL(GrB_INVALID_VALUE, "unsupported kind");
     }
 
     GrB_Index nv = 0;
@@ -1208,7 +1213,7 @@ done:
 //------------------------------------------------------------------------------
 
 GrB_Info CFL_Pat_eps(Matrix *delta_S, const LAGraph_rule_Pat *pat, GrB_Index n,
-                    int8_t optimizations) {
+                     int8_t optimizations) {
     GrB_Info info = GrB_SUCCESS;
     pat_tup t = {0};
     GrB_Matrix M = NULL;
@@ -1218,7 +1223,7 @@ GrB_Info CFL_Pat_eps(Matrix *delta_S, const LAGraph_rule_Pat *pat, GrB_Index n,
     int64_t span = (int64_t)pat->masks * pat->states * pat->states;
     if (off < 0 || off >= span) {
         PAT_FAIL(GrB_INDEX_OUT_OF_BOUNDS, "EPS: block symbol %d is outside S pattern",
-                pat->block_symbol);
+                 pat->block_symbol);
     }
     GrB_Index m = (GrB_Index)(off / ((int64_t)pat->states * pat->states));
     GrB_Index qoff = (GrB_Index)(off % ((int64_t)pat->states * pat->states));
@@ -1246,19 +1251,19 @@ done:
 }
 
 GrB_Info CFL_Pat_shape(const LAGraph_Pat_pattern *pat, GrB_Index n, GrB_Index *nrows,
-                          GrB_Index *ncols) {
+                       GrB_Index *ncols) {
     GrB_Index np = n * pat->states;
     switch (pat->role.kind) {
-        case LAGraph_PAT_SYM_S:
-            *nrows = np;
-            *ncols = (GrB_Index)pat->masks * np;
-            break;
-        case LAGraph_PAT_SYM_PATILY:
-            *nrows = (GrB_Index)pat->masks * pat->idx_count * np;
-            *ncols = np;
-            break;
-        default:
-            return GrB_INVALID_VALUE;
+    case LAGraph_PAT_SYM_S:
+        *nrows = np;
+        *ncols = (GrB_Index)pat->masks * np;
+        break;
+    case LAGraph_PAT_SYM_PATILY:
+        *nrows = (GrB_Index)pat->masks * pat->idx_count * np;
+        *ncols = np;
+        break;
+    default:
+        return GrB_INVALID_VALUE;
     }
     return GrB_SUCCESS;
 }
@@ -1269,8 +1274,8 @@ static int64_t pattern_span(const LAGraph_Pat_pattern *f) {
 }
 
 GrB_Info CFL_Pat_split(GrB_Matrix *outputs, Matrix *matrix,
-                      const LAGraph_Pat_pattern *pat, GrB_Index n,
-                      int8_t optimizations) {
+                       const LAGraph_Pat_pattern *pat, GrB_Index n,
+                       int8_t optimizations) {
     GrB_Info info = GrB_SUCCESS;
     pat_operand op = {0};
     pat_tup t = {0};
@@ -1289,10 +1294,9 @@ GrB_Info CFL_Pat_split(GrB_Matrix *outputs, Matrix *matrix,
     GrB_Index expected_cols = is_pat ? np : (GrB_Index)pat->masks * np;
 
     if (mr != expected_rows || mc != expected_cols) {
-        PAT_FAIL(GrB_DIMENSION_MISMATCH,
-                "split: matrix is %lux%lu, expected %lux%lu",
-                (unsigned long)mr, (unsigned long)mc,
-                (unsigned long)expected_rows, (unsigned long)expected_cols);
+        PAT_FAIL(GrB_DIMENSION_MISMATCH, "split: matrix is %lux%lu, expected %lux%lu",
+                 (unsigned long)mr, (unsigned long)mc, (unsigned long)expected_rows,
+                 (unsigned long)expected_cols);
     }
     PAT_TRY(tup_from_matrix(&t, op.M));
 
@@ -1309,20 +1313,21 @@ GrB_Info CFL_Pat_split(GrB_Matrix *outputs, Matrix *matrix,
         GrB_Index blk = r / np, rr = r % np;
         GrB_Index m, idx, cc;
         if (is_pat) {
-            m   = blk / pat->idx_count;
+            m = blk / pat->idx_count;
             idx = blk % pat->idx_count;
-            cc  = c;
+            cc = c;
         } else {
-            m   = c / np;
+            m = c / np;
             idx = 0;
-            cc  = c % np;
+            cc = c % np;
         }
         GrB_Index qr = rr / n, qc = cc / n;
-        int64_t o = (int64_t)m * pat->role.mask_stride + (int64_t)qr * pat->role.qrow_stride +
+        int64_t o = (int64_t)m * pat->role.mask_stride +
+                    (int64_t)qr * pat->role.qrow_stride +
                     (int64_t)qc * pat->role.qcol_stride + (int64_t)idx;
         if (o < 0 || o >= total) {
             PAT_FAIL(GrB_INDEX_OUT_OF_BOUNDS, "split: id offset %ld outside [0,%ld)",
-                    (long)o, (long)total);
+                     (long)o, (long)total);
         }
         off[i] = (GrB_Index)o;
         xs[i] = rr % n;
@@ -1349,7 +1354,7 @@ GrB_Info CFL_Pat_split(GrB_Matrix *outputs, Matrix *matrix,
     }
     for (int64_t o = 0; o < total && info >= GrB_SUCCESS; o++) {
         PAT_TRY(build_matrix(&outputs[pat->role.base + o], sx + cnt[o], sy + cnt[o],
-                            cnt[o + 1] - cnt[o], n, n));
+                             cnt[o + 1] - cnt[o], n, n));
     }
     LAGraph_Free((void **)&sx, NULL);
     LAGraph_Free((void **)&sy, NULL);
@@ -1374,40 +1379,39 @@ int64_t CFL_Pat_span(const LAGraph_rule_Pat *pat, int role_index) {
     const LAGraph_Pat_role *r = &pat->role[role_index];
     int64_t s = (int64_t)pat->masks * pat->states * pat->states;
     switch (r->kind) {
-        case LAGraph_PAT_SYM_S:
-            return s;
-        case LAGraph_PAT_SYM_PATILY:
-            return s * pat->idx_count;
-        default:
-            return 0;
+    case LAGraph_PAT_SYM_S:
+        return s;
+    case LAGraph_PAT_SYM_PATILY:
+        return s * pat->idx_count;
+    default:
+        return 0;
     }
 }
 
-static const char *pat_expected(LAGraph_Pat_kind kind, bool all,
-                               LAGraph_Pat_sym exp[3]) {
+static const char *pat_expected(LAGraph_Pat_kind kind, bool all, LAGraph_Pat_sym exp[3]) {
     const LAGraph_Pat_sym P = LAGraph_PAT_SYM_PLAIN, S = LAGraph_PAT_SYM_S,
-                         F = LAGraph_PAT_SYM_PATILY;
+                          F = LAGraph_PAT_SYM_PATILY;
     switch (kind) {
-        case LAGraph_PAT_SCALE:
-            exp[0] = S, exp[1] = P, exp[2] = S;
-            return "SCALE";
-        case LAGraph_PAT_RIGHT:
-            exp[0] = F, exp[1] = S, exp[2] = P;
-            return "RIGHT";
-        case LAGraph_PAT_LEFT:
-            exp[0] = F, exp[1] = P, exp[2] = F;
-            return "LEFT";
-        case LAGraph_PAT_CONV:
-            exp[0] = S, exp[1] = all ? F : P, exp[2] = S;
-            return "CONV";
-        case LAGraph_PAT_EPS:
-            exp[0] = S, exp[1] = P, exp[2] = P;
-            return "EPS";
-        case LAGraph_PAT_PROJECT:
-            exp[0] = P, exp[1] = S, exp[2] = P;
-            return "PROJECT";
-        default:
-            return NULL;
+    case LAGraph_PAT_SCALE:
+        exp[0] = S, exp[1] = P, exp[2] = S;
+        return "SCALE";
+    case LAGraph_PAT_RIGHT:
+        exp[0] = F, exp[1] = S, exp[2] = P;
+        return "RIGHT";
+    case LAGraph_PAT_LEFT:
+        exp[0] = F, exp[1] = P, exp[2] = F;
+        return "LEFT";
+    case LAGraph_PAT_CONV:
+        exp[0] = S, exp[1] = all ? F : P, exp[2] = S;
+        return "CONV";
+    case LAGraph_PAT_EPS:
+        exp[0] = S, exp[1] = P, exp[2] = P;
+        return "EPS";
+    case LAGraph_PAT_PROJECT:
+        exp[0] = P, exp[1] = S, exp[2] = P;
+        return "PROJECT";
+    default:
+        return NULL;
     }
 }
 
@@ -1431,19 +1435,22 @@ GrB_Info CFL_Pat_check(const LAGraph_rule_Pat *pat, size_t symbols_amount, char 
     for (int j = 0; j < 3; j++) {
         if (pat->role[j].kind != exp[j]) {
             Pat_BAD("Pat %s: role %d has kind %d, expected %d", name, j,
-                   (int)pat->role[j].kind, (int)exp[j]);
+                    (int)pat->role[j].kind, (int)exp[j]);
         }
         if (exp[j] != LAGraph_PAT_SYM_PLAIN) {
             int64_t span = CFL_Pat_span(pat, j);
-            if (pat->role[j].base < 0 || (size_t)(pat->role[j].base + span) > symbols_amount) {
+            if (pat->role[j].base < 0 ||
+                (size_t)(pat->role[j].base + span) > symbols_amount) {
                 Pat_BAD("Pat %s: role %d ids [%d, %d) are outside [0, %zu)", name, j,
-                       pat->role[j].base, (int)(pat->role[j].base + span), symbols_amount);
+                        pat->role[j].base, (int)(pat->role[j].base + span),
+                        symbols_amount);
             }
         }
     }
     if (pat->kind == LAGraph_PAT_CONV && pat->element != LAGraph_PAT_ALL_ELEMENTS &&
         (pat->element < 0 || pat->element >= (int64_t)pat->masks)) {
-        Pat_BAD("Pat CONV: element %ld is outside [0, %u)", (long)pat->element, pat->masks);
+        Pat_BAD("Pat CONV: element %ld is outside [0, %u)", (long)pat->element,
+                pat->masks);
     }
     if (pat->state != NULL) {
         for (uint32_t e = 0; e < pat->state->nnz; e++) {
@@ -1452,7 +1459,7 @@ GrB_Info CFL_Pat_check(const LAGraph_rule_Pat *pat, size_t symbols_amount, char 
                 pat->state->entries[e].col < 0 ||
                 (uint32_t)pat->state->entries[e].col >= pat->states) {
                 Pat_BAD("Pat %s: state map entry %u is outside [0, %u)", name, e,
-                       pat->states);
+                        pat->states);
             }
         }
     }
@@ -1461,7 +1468,7 @@ GrB_Info CFL_Pat_check(const LAGraph_rule_Pat *pat, size_t symbols_amount, char 
         int64_t span = (int64_t)pat->masks * pat->states * pat->states;
         if (off < 0 || off >= span) {
             Pat_BAD("Pat EPS: block symbol %d is outside the S pattern",
-                   pat->block_symbol);
+                    pat->block_symbol);
         }
     }
     if (pat->kind == LAGraph_PAT_PROJECT) {
@@ -1469,7 +1476,7 @@ GrB_Info CFL_Pat_check(const LAGraph_rule_Pat *pat, size_t symbols_amount, char 
         int64_t span = (int64_t)pat->masks * pat->states * pat->states;
         if (off < 0 || off >= span) {
             Pat_BAD("Pat PROJECT: block symbol %d is outside the S pattern",
-                   pat->block_symbol);
+                    pat->block_symbol);
         }
     }
 #undef Pat_BAD
@@ -1477,7 +1484,7 @@ GrB_Info CFL_Pat_check(const LAGraph_rule_Pat *pat, size_t symbols_amount, char 
 }
 
 static GrB_Info pat_make_Pel(GrB_Matrix *P, GrB_Index np, GrB_Index N,
-                            LAGraph_Pat_group g, GrB_Index el) {
+                             LAGraph_Pat_group g, GrB_Index el) {
     GrB_Info info = GrB_SUCCESS;
     GrB_Index nz = N * np;
     GrB_Index *r = NULL, *c = NULL;
@@ -1506,7 +1513,7 @@ done:
 }
 
 static GrB_Info pat_make_T_matrix(GrB_Matrix *T_out, const LAGraph_Pat_state_map *T,
-                                 uint32_t R) {
+                                  uint32_t R) {
     GrB_Info info = GrB_SUCCESS;
     uint32_t nT = T ? T->nnz : R;
     GrB_Index *r = NULL, *c = NULL;
@@ -1541,7 +1548,7 @@ done:
 //------------------------------------------------------------------------------
 
 GrB_Info CFL_Pat_context_init(Pat_Context *ctx, GrB_Index N, GrB_Index R, GrB_Index np,
-                         LAGraph_Pat_group g) {
+                              LAGraph_Pat_group g) {
     GrB_Info info = GrB_SUCCESS;
     memset(ctx, 0, sizeof(*ctx));
     ctx->N = N;
@@ -1610,7 +1617,7 @@ GrB_Info CFL_Pat_context_init(Pat_Context *ctx, GrB_Index N, GrB_Index R, GrB_In
 
     PAT_TRY(GrB_Matrix_new(&ctx->Pbig, GrB_BOOL, N * N * np, N * np));
     PAT_TRY(GrB_kronecker(ctx->Pbig, GrB_NULL, GrB_NULL, GxB_ANY_PAIR_BOOL, Pi_all,
-                       ctx->I_np, GrB_NULL));
+                          ctx->I_np, GrB_NULL));
     GrB_free(&Pi_all);
 
 done:
