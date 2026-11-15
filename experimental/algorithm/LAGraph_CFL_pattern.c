@@ -1273,15 +1273,70 @@ static int64_t pattern_span(const LAGraph_Pat_pattern *f) {
     return f->role.kind == LAGraph_PAT_SYM_PATILY ? s * f->idx_count : s;
 }
 
+static GrB_Info build_matrix_scalar(GrB_Matrix *out, GrB_Scalar val, const GrB_Index *r,
+                                    const GrB_Index *c, GrB_Index nnz, GrB_Index nrows,
+                                    GrB_Index ncols) {
+    GrB_Info info = GrB_SUCCESS;
+    *out = NULL;
+    PAT_TRY(GrB_Matrix_new(out, GrB_BOOL, nrows, ncols));
+    if (nnz > 0) {
+        PAT_TRY(GxB_Matrix_build_Scalar(*out, r, c, val, nnz));
+    }
+done:
+    if (info < GrB_SUCCESS) {
+        GrB_free(out);
+    }
+    return info;
+}
+
+typedef struct {
+    GrB_Index np;
+    GrB_Index n;
+    GrB_Index idx_count;
+    bool is_pat;
+    int64_t ms;  // mask_stride
+    int64_t qrs; // qrow_stride
+    int64_t qcs; // qcol_stride
+} pat_split_geom;
+
+// Row-dependent offset contribution and local row coordinate x within block
+static inline void pat_split_row(const pat_split_geom *g, GrB_Index r, int64_t *rp,
+                                 GrB_Index *x) {
+    GrB_Index blk = r / g->np;
+    GrB_Index rr = r % g->np;
+    int64_t m = 0;
+    int64_t idx = 0;
+    if (g->is_pat) {
+        m = (int64_t)(blk / g->idx_count);
+        idx = (int64_t)(blk % g->idx_count);
+    }
+    *rp = m * g->ms + (int64_t)(rr / g->n) * g->qrs + idx;
+    *x = rr % g->n;
+}
+
+// Column-dependent offset contribution and local column coordinate y within block
+static inline void pat_split_col(const pat_split_geom *g, GrB_Index c, int64_t *cp,
+                                 GrB_Index *y) {
+    int64_t m = 0;
+    GrB_Index cc = c;
+    if (!g->is_pat) {
+        m = (int64_t)(c / g->np);
+        cc = c % g->np;
+    }
+    *cp = m * g->ms + (int64_t)(cc / g->n) * g->qcs;
+    *y = cc % g->n;
+}
+
 GrB_Info CFL_Pat_split(GrB_Matrix *outputs, Matrix *matrix,
                        const LAGraph_Pat_pattern *pat, GrB_Index n,
                        int8_t optimizations) {
     GrB_Info info = GrB_SUCCESS;
     pat_operand op = {0};
     pat_tup t = {0};
-    GrB_Index *off = NULL, *cnt = NULL, *xs = NULL, *ys = NULL, *pos = NULL;
+    GrB_Index *cnt = NULL, *pos = NULL, *sx = NULL, *sy = NULL;
+    GrB_Scalar one = NULL;
     int64_t total = pattern_span(pat);
-    GrB_Index np = n * pat->states, R = pat->states;
+    GrB_Index np = n * pat->states;
     bool is_pat = pat->role.kind == LAGraph_PAT_SYM_PATILY;
 
     PAT_TRY(CFL_matrix_update(matrix));
@@ -1300,73 +1355,89 @@ GrB_Info CFL_Pat_split(GrB_Matrix *outputs, Matrix *matrix,
     }
     PAT_TRY(tup_from_matrix(&t, op.M));
 
-    if (LAGraph_Calloc((void **)&off, t.n, sizeof(GrB_Index), NULL) < 0 ||
-        LAGraph_Calloc((void **)&xs, t.n, sizeof(GrB_Index), NULL) < 0 ||
-        LAGraph_Calloc((void **)&ys, t.n, sizeof(GrB_Index), NULL) < 0 ||
-        LAGraph_Calloc((void **)&cnt, (size_t)total + 1, sizeof(GrB_Index), NULL) < 0 ||
-        LAGraph_Calloc((void **)&pos, (size_t)total + 1, sizeof(GrB_Index), NULL) < 0) {
+    pat_split_geom g = {
+        .np = np,
+        .n = n,
+        .idx_count = pat->idx_count,
+        .is_pat = is_pat,
+        .ms = pat->role.mask_stride,
+        .qrs = pat->role.qrow_stride,
+        .qcs = pat->role.qcol_stride,
+    };
+    const GrB_Index nnz = t.n;
+
+    if (LAGraph_Calloc((void **)&cnt, (size_t)total + 1, sizeof(GrB_Index), NULL) < 0 ||
+        LAGraph_Malloc((void **)&pos, (size_t)total + 1, sizeof(GrB_Index), NULL) < 0 ||
+        LAGraph_Malloc((void **)&sx, nnz ? nnz : 1, sizeof(GrB_Index), NULL) < 0 ||
+        LAGraph_Malloc((void **)&sy, nnz ? nnz : 1, sizeof(GrB_Index), NULL) < 0) {
         PAT_FAIL(GrB_OUT_OF_MEMORY, "split: out of memory");
     }
 
-    for (GrB_Index i = 0; i < t.n; i++) {
-        GrB_Index r = t.r[i], c = t.c[i];
-        GrB_Index blk = r / np, rr = r % np;
-        GrB_Index m, idx, cc;
-        if (is_pat) {
-            m = blk / pat->idx_count;
-            idx = blk % pat->idx_count;
-            cc = c;
-        } else {
-            m = c / np;
-            idx = 0;
-            cc = c % np;
+    // Pass 1: counting elements in each bucket (row part cached across runs)
+    {
+        bool have_row = false;
+        GrB_Index lr = 0, x = 0, y = 0;
+        int64_t rp = 0, cp = 0;
+        for (GrB_Index i = 0; i < nnz; i++) {
+            GrB_Index r = t.r[i];
+            if (!have_row || r != lr) {
+                pat_split_row(&g, r, &rp, &x);
+                lr = r;
+                have_row = true;
+            }
+            pat_split_col(&g, t.c[i], &cp, &y);
+            int64_t o = rp + cp;
+            if (o < 0 || o >= total) {
+                PAT_FAIL(GrB_INDEX_OUT_OF_BOUNDS, "split: id offset %ld outside [0,%ld)",
+                         (long)o, (long)total);
+            }
+            cnt[o + 1]++;
         }
-        GrB_Index qr = rr / n, qc = cc / n;
-        int64_t o = (int64_t)m * pat->role.mask_stride +
-                    (int64_t)qr * pat->role.qrow_stride +
-                    (int64_t)qc * pat->role.qcol_stride + (int64_t)idx;
-        if (o < 0 || o >= total) {
-            PAT_FAIL(GrB_INDEX_OUT_OF_BOUNDS, "split: id offset %ld outside [0,%ld)",
-                     (long)o, (long)total);
-        }
-        off[i] = (GrB_Index)o;
-        xs[i] = rr % n;
-        ys[i] = cc % n;
-        cnt[o + 1]++;
     }
 
+    // Prefix sums -> starting positions
     for (int64_t o = 0; o < total; o++) {
         cnt[o + 1] += cnt[o];
     }
     memcpy(pos, cnt, ((size_t)total + 1) * sizeof(GrB_Index));
 
-    GrB_Index *sx = NULL, *sy = NULL;
-    if (LAGraph_Calloc((void **)&sx, t.n, sizeof(GrB_Index), NULL) < 0 ||
-        LAGraph_Calloc((void **)&sy, t.n, sizeof(GrB_Index), NULL) < 0) {
-        LAGraph_Free((void **)&sx, NULL);
-        LAGraph_Free((void **)&sy, NULL);
-        PAT_FAIL(GrB_OUT_OF_MEMORY, "split: out of memory");
+    // Pass 2: distribution across the bins directly into sx/sy
+    {
+        bool have_row = false;
+        GrB_Index lr = 0, x = 0, y = 0;
+        int64_t rp = 0, cp = 0;
+        for (GrB_Index i = 0; i < nnz; i++) {
+            GrB_Index r = t.r[i];
+            if (!have_row || r != lr) {
+                pat_split_row(&g, r, &rp, &x);
+                lr = r;
+                have_row = true;
+            }
+            pat_split_col(&g, t.c[i], &cp, &y);
+            GrB_Index p = pos[rp + cp]++;
+            sx[p] = x;
+            sy[p] = y;
+        }
     }
-    for (GrB_Index i = 0; i < t.n; i++) {
-        GrB_Index p = pos[off[i]]++;
-        sx[p] = xs[i];
-        sy[p] = ys[i];
+
+    tup_free(&t);
+
+    PAT_TRY(GrB_Scalar_new(&one, GrB_BOOL));
+    PAT_TRY(GrB_Scalar_setElement_BOOL(one, true));
+    PAT_TRY(GrB_Scalar_wait(one, GrB_MATERIALIZE));
+
+    for (int64_t o = 0; o < total; o++) {
+        PAT_TRY(build_matrix_scalar(&outputs[pat->role.base + o], one, sx + cnt[o],
+                                    sy + cnt[o], cnt[o + 1] - cnt[o], n, n));
     }
-    for (int64_t o = 0; o < total && info >= GrB_SUCCESS; o++) {
-        PAT_TRY(build_matrix(&outputs[pat->role.base + o], sx + cnt[o], sy + cnt[o],
-                             cnt[o + 1] - cnt[o], n, n));
-    }
-    LAGraph_Free((void **)&sx, NULL);
-    LAGraph_Free((void **)&sy, NULL);
-    (void)R;
 
 done:
+    GrB_free(&one);
     tup_free(&t);
-    LAGraph_Free((void **)&off, NULL);
-    LAGraph_Free((void **)&xs, NULL);
-    LAGraph_Free((void **)&ys, NULL);
     LAGraph_Free((void **)&cnt, NULL);
     LAGraph_Free((void **)&pos, NULL);
+    LAGraph_Free((void **)&sx, NULL);
+    LAGraph_Free((void **)&sy, NULL);
     pat_operand_free(&op);
     return info;
 }
