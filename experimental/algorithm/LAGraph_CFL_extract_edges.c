@@ -120,7 +120,7 @@ typedef struct {
     bool iso;
     bool open;
     uint64_t *visited;
-    uint32_t *bstart;
+    GrB_Index *bstart;
     uint32_t shift;
     GrB_Index nbuckets;
 } PathsView;
@@ -358,12 +358,12 @@ static GrB_Info paths_view_close(PathsView *v) {
 
 // Builds a bucket index for rapid row lookup inside sparse matrices.
 static GrB_Info paths_view_build_buckets(PathsView *v, GrB_Index n) {
-    if (v->nvec < 32 || v->nvec > UINT32_MAX) {
+    if (v->nvec < 32) {
         return GrB_SUCCESS;
     }
 
-    size_t base = ((size_t)v->nvec * 2 + v->nnz) * sizeof(GrB_Index);
-    GrB_Index max_nb = (GrB_Index)(base / BUCKET_MEM_BUDGET_DIVISOR / sizeof(uint32_t));
+    GrB_Index base = (v->nvec * 2 + v->nnz) * sizeof(GrB_Index);
+    GrB_Index max_nb = base / BUCKET_MEM_BUDGET_DIVISOR / sizeof(GrB_Index);
     if (max_nb < v->nvec) {
         max_nb = v->nvec;
     }
@@ -375,7 +375,7 @@ static GrB_Info paths_view_build_buckets(PathsView *v, GrB_Index n) {
 
     GrB_Index nb = (n >> shift) + 1;
     GrB_Info info =
-        LAGraph_Malloc((void **)&v->bstart, (size_t)(nb + 1), sizeof(uint32_t), NULL);
+        LAGraph_Malloc((void **)&v->bstart, nb + 1, sizeof(GrB_Index), NULL);
     if (info != GrB_SUCCESS) {
         return info;
     }
@@ -388,7 +388,7 @@ static GrB_Info paths_view_build_buckets(PathsView *v, GrB_Index n) {
         while (m < v->nvec && (v->Ah[m] >> shift) < b) {
             m++;
         }
-        v->bstart[b] = (uint32_t)m;
+        v->bstart[b] = m;
     }
 
     return GrB_SUCCESS;
@@ -419,7 +419,7 @@ static GrB_Info paths_view_open(PathsView *v, GrB_Matrix mat, GrB_Index n,
     v->nnz = (v->Ap && v->nvec) ? v->Ap[v->nvec] : 0;
 
     if (make_visited && v->nnz > 0) {
-        info = LAGraph_Calloc((void **)&v->visited, (size_t)((v->nnz + 63) / 64),
+        info = LAGraph_Calloc((void **)&v->visited, (v->nnz + 63) / 64,
                               sizeof(uint64_t), NULL);
         if (info != GrB_SUCCESS) {
             paths_view_close(v);
@@ -556,7 +556,7 @@ static GrB_Info init_row_presence(RowPresence *rp, const PathsView *fast_paths,
 
     rp->words = (symbols_amount + 63) / 64;
     GrB_Info info =
-        LAGraph_Calloc((void **)&rp->bits, (size_t)n * rp->words, sizeof(uint64_t), NULL);
+        LAGraph_Calloc((void **)&rp->bits, n * rp->words, sizeof(uint64_t), NULL);
     if (info != GrB_SUCCESS) {
         return info;
     }
@@ -573,7 +573,7 @@ static GrB_Info init_row_presence(RowPresence *rp, const PathsView *fast_paths,
         for (GrB_Index h = 0; h < v->nvec; h++) {
             GrB_Index row = v->Ah[h];
             if (row < n) {
-                rp->bits[(size_t)row * rp->words + word_offset] |= mask;
+                rp->bits[row * rp->words + word_offset] |= mask;
             }
         }
     }
@@ -588,7 +588,7 @@ static inline bool row_presence_has(const RowPresence *rp, int32_t symbol,
     }
     size_t word_offset = (size_t)symbol >> 6;
     uint64_t mask = UINT64_C(1) << (symbol & 63);
-    return (rp->bits[(size_t)row * rp->words + word_offset] & mask) != 0;
+    return (rp->bits[row * rp->words + word_offset] & mask) != 0;
 }
 
 static void free_row_presence(RowPresence *rp) {
@@ -813,8 +813,7 @@ static GrB_Info cfl_build_edge_matrix(GrB_Matrix *out, GrB_Index n,
 
     info = GrB_Matrix_new(out, GrB_BOOL, n, n);
     if (info == GrB_SUCCESS) {
-        info = GrB_Matrix_build_BOOL(*out, b->rows, b->cols, bool_values, (GrB_Index)b->n,
-                                     GrB_LOR);
+        info = GrB_Matrix_build_BOOL(*out, b->rows, b->cols, bool_values, b->n, GrB_LOR);
     }
     LAGraph_Free((void **)&bool_values, NULL);
     return info;
@@ -929,7 +928,7 @@ static GrB_Info extract_edges_worklist(GrB_Matrix *edges, const GrB_Matrix *R,
             goto cleanup;
         }
 
-        size_t alloc_nz = (size_t)(nz ? nz : 1);
+        GrB_Index alloc_nz = nz ? nz : 1;
         info = LAGraph_Malloc((void **)&pair_rows, alloc_nz, sizeof(GrB_Index), NULL);
         if (info != GrB_SUCCESS) {
             goto cleanup;
@@ -1250,19 +1249,19 @@ GrB_Info LAGraph_CFL_extract_edges(GrB_Matrix *edges, const GrB_Matrix *reach_ma
         if (rule.indexed_count == 0) {
             new_rules[nr_idx++] = rule;
         } else {
-            for (size_t rule_index = 0; rule_index < rule.indexed_count; rule_index++) {
+            for (uint32_t rule_index = 0; rule_index < rule.indexed_count; rule_index++) {
                 LAGraph_rule_EWCNF exploded_rule = rule;
                 exploded_rule.indexed_count = 0;
                 exploded_rule.indexed = 0;
 
                 if (rule.nonterm != -1 && (rule.indexed & LAGraph_EWNCF_INDEX_NONTERM)) {
-                    exploded_rule.nonterm = rule.nonterm + (int32_t)rule_index;
+                    exploded_rule.nonterm = rule.nonterm + rule_index;
                 }
                 if (rule.prod_A != -1 && (rule.indexed & LAGraph_EWNCF_INDEX_PROD_A)) {
-                    exploded_rule.prod_A = rule.prod_A + (int32_t)rule_index;
+                    exploded_rule.prod_A = rule.prod_A + rule_index;
                 }
                 if (rule.prod_B != -1 && (rule.indexed & LAGraph_EWNCF_INDEX_PROD_B)) {
-                    exploded_rule.prod_B = rule.prod_B + (int32_t)rule_index;
+                    exploded_rule.prod_B = rule.prod_B + rule_index;
                 }
                 new_rules[nr_idx++] = exploded_rule;
             }
