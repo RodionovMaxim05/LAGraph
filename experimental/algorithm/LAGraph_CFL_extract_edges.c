@@ -11,7 +11,7 @@
 // using cfl_gallop_search.
 //  - Zero-copy HyperCSR unpack without GrB_Matrix_dup, qsort, or dense row
 // offsets.
-//  - Usage of PathsView (bucket index), RowPresence, and visited bitsets.
+//  - Usage of PathsView (bucket index), CFL_RowPresence, and visited bitsets.
 //------------------------------------------------------------------------------
 
 #include "LG_internal.h"
@@ -25,6 +25,9 @@
 // Memory budget divisor for bucket index allocation.
 #define BUCKET_MEM_BUDGET_DIVISOR 4
 
+// Minimum number of non-empty rows required before allocating a bucket index.
+#define MIN_VECS_FOR_BUCKETS 32
+
 // Maximum range size threshold for switching from binary search to linear scan.
 #define BINARY_SEARCH_THRESHOLD 8
 
@@ -33,19 +36,14 @@
 #define RADIX_SIZE (1u << RADIX_BITS)
 #define SORT_SMALL 512
 
-#define LG_FREE_WORK                                                                     \
-    do {                                                                                 \
-        LAGraph_Free((void **)&new_rules, NULL);                                         \
-        LAGraph_Free((void **)&triples, NULL);                                           \
-        LAGraph_Free((void **)&terminal_rules, NULL);                                    \
-    } while (0)
+// --- Grammar & Rule Indices ---
 
 // Binary rule A -> B C
 typedef struct {
     int32_t A; // Left-hand side symbol
     int32_t B; // First symbol on the right-hand side
     int32_t C; // Second symbol on the right-hand side
-} CFL_triple;
+} CFL_Triple;
 
 // Terminal rule A -> a
 typedef struct {
@@ -53,56 +51,32 @@ typedef struct {
     int32_t a; // Right-hand terminal symbol
 } CFL_TermRule;
 
-// Represents a pair of vertex indices (i, j) in graph traversal
+// Right-hand side pair (B, C) of a binary rule stored inside BinaryIndex.
 typedef struct {
-    GrB_Index src_node;
-    GrB_Index dst_node;
-} CFL_VertexPair;
+    int32_t B;
+    int32_t C;
+} BinRule;
 
-// Dynamic queue for vertex pairs associated with a specific nonterminal symbol
+// CSR-style lookup index mapping nonterminal A to its sorted, deduplicated
+// binary rules A -> B C.
 typedef struct {
-    CFL_VertexPair *v;
-    size_t n, cap;
-} CFL_PairQueue;
+    BinRule *rules; // Flat array of binary rules grouped by LHS symbol A
+    size_t *offset; // Row offsets [symbols_amount + 1] into `rules`
+} BinaryIndex;
 
-// De-multiplexed BFS frontier holding pair queues for all nonterminals
+// Wrapper for a single terminal symbol stored inside TermIndex.
 typedef struct {
-    CFL_PairQueue *q;    // Array of pair queues [symbols_amount]
-    int32_t *active;     // Nonterminals with non-empty queues at current BFS level
-    size_t active_count; // Number of active nonterminals
-} CFL_Frontier;
+    int32_t a;
+} TermRule;
 
-// Resolves pattern role IDs based on mask, rows, columns, and index offsets.
-static inline int32_t pat_role_id(const LAGraph_Pat_role *role, int64_t mask,
-                                  int64_t qrow, int64_t qcol, int64_t idx) {
-    if (role->kind == LAGraph_PAT_SYM_PLAIN) {
-        return role->base + (int32_t)idx;
-    }
-    return role->base + (int32_t)(mask * role->mask_stride + qrow * role->qrow_stride +
-                                  qcol * role->qcol_stride + idx);
-}
+// CSR-style lookup index mapping nonterminal A to its sorted, deduplicated
+// terminal rules A -> a.
+typedef struct {
+    TermRule *rules; // Flat array of terminal rules grouped by LHS symbol A
+    size_t *offset;  // Row offsets [symbols_amount + 1] into `rules`
+} TermIndex;
 
-// Validates and appends a binary CFL triple into the dynamically resizing triples buffer.
-#define EMIT(pa, pb, pc)                                                                 \
-    do {                                                                                 \
-        int32_t a_ = (pa), b_ = (pb), c_ = (pc);                                         \
-        if (a_ >= 0 && b_ >= 0 && c_ >= 0 && (size_t)a_ < symbols_amount &&              \
-            (size_t)b_ < symbols_amount && (size_t)c_ < symbols_amount &&                \
-            reach_matrices[a_] != NULL && reach_matrices[b_] != NULL &&                  \
-            reach_matrices[c_] != NULL) {                                                \
-            if (triples_count == triples_cap) {                                          \
-                size_t ncap = triples_cap ? 2 * triples_cap : 64;                        \
-                if (ncap < triples_cap || ncap > SIZE_MAX / sizeof(CFL_triple)) {        \
-                    info = GrB_OUT_OF_MEMORY;                                            \
-                    goto cleanup;                                                        \
-                }                                                                        \
-                LG_TRY(LAGraph_Realloc((void **)&triples, ncap, triples_cap,             \
-                                       sizeof(CFL_triple), msg));                        \
-                triples_cap = ncap;                                                      \
-            }                                                                            \
-            triples[triples_count++] = (CFL_triple){a_, b_, c_};                         \
-        }                                                                                \
-    } while (0)
+// --- Graph Views & Bitsets ---
 
 // Zero-copy view wrapper around GraphBLAS HyperCSR matrices for fast indexed access.
 typedef struct {
@@ -125,36 +99,44 @@ typedef struct {
     GrB_Index nbuckets;
 } PathsView;
 
+// Dense bit-matrix tracking which nonterminal reachability matrices contain
+// at least one entry in a given row.
 typedef struct {
-    size_t words;
-    uint64_t *bits;
-} RowPresence;
+    size_t words;   // Number of 64-bit words per row: ceil(symbols_amount / 64)
+    uint64_t *bits; // Bit array [n * words] indexed by [row * words + word]
+} CFL_RowPresence;
 
-typedef struct {
-    int32_t B;
-    int32_t C;
-} BinRule;
+// --- BFS Frontier & Output Buffers ---
 
+// Represents a pair of vertex indices (i, j) in graph traversal
 typedef struct {
-    BinRule *rules;
-    size_t *offset;
-} BinaryIndex;
+    GrB_Index src_node;
+    GrB_Index dst_node;
+} CFL_VertexPair;
 
+// Dynamic queue for vertex pairs associated with a specific nonterminal symbol
 typedef struct {
-    int32_t a;
-} TermRule;
+    CFL_VertexPair *v; // Contiguous buffer of vertex pairs
+    size_t n;          // Current number of pairs in the queue
+    size_t cap;        // Allocated capacity of `v` in elements
+} CFL_PairQueue;
 
+// De-multiplexed BFS frontier holding pair queues for all nonterminals
 typedef struct {
-    TermRule *rules;
-    size_t *offset;
-} TermIndex;
+    CFL_PairQueue *q;    // Array of pair queues [symbols_amount]
+    int32_t *active;     // Nonterminals with non-empty queues at current BFS level
+    size_t active_count; // Number of active nonterminals
+} CFL_Frontier;
 
+// Dynamic coordinate buffer (COO) accumulating extracted terminal edges (i, j).
 typedef struct {
-    GrB_Index *rows;
-    GrB_Index *cols;
-    size_t n;
-    size_t cap;
+    GrB_Index *rows; // Source vertex indices i
+    GrB_Index *cols; // Destination vertex indices j
+    size_t n;        // Current number of buffered edges
+    size_t cap;      // Allocated capacity of `rows` and `cols` in elements
 } CFL_EdgeBuffer;
+
+// --- Low-Level Bitwise & Search Helpers ---
 
 static inline size_t cfl_grow_capacity(size_t current_cap, size_t min_needed) {
     if (current_cap == 0) {
@@ -165,6 +147,13 @@ static inline size_t cfl_grow_capacity(size_t current_cap, size_t min_needed) {
         new_cap = min_needed;
     }
     return new_cap;
+}
+
+static inline bool cfl_bit_test_and_set(uint64_t *visited, GrB_Index p) {
+    uint64_t m = UINT64_C(1) << (p & 63);
+    bool old = (visited[p >> 6] & m) != 0;
+    visited[p >> 6] |= m;
+    return old;
 }
 
 // Exponential search (galloping search) helper to locate elements in sorted arrays.
@@ -190,6 +179,29 @@ static inline GrB_Index cfl_gallop_search(const GrB_Index *arr, GrB_Index pos,
     }
     return low;
 }
+
+static inline bool cfl_gallop_next_match(const GrB_Index *a, size_t a_len, size_t *a_idx,
+                                         const GrB_Index *b, GrB_Index b_end,
+                                         GrB_Index *b_idx) {
+    size_t i = *a_idx;
+    GrB_Index j = *b_idx;
+    while (i < a_len && j < b_end) {
+        if (a[i] < b[j]) {
+            i = cfl_gallop_search(a, i, a_len, b[j]);
+        } else if (b[j] < a[i]) {
+            j = cfl_gallop_search(b, j, b_end, a[i]);
+        } else {
+            *a_idx = i;
+            *b_idx = j;
+            return true;
+        }
+    }
+    *a_idx = i;
+    *b_idx = j;
+    return false;
+}
+
+// --- Queue & Frontier Operations ---
 
 static inline GrB_Info cfl_pair_queue_push(CFL_PairQueue *q, CFL_VertexPair pair) {
     if (q->n == q->cap) {
@@ -343,6 +355,27 @@ static void cfl_frontier_free(CFL_Frontier *F, size_t symbols_amount) {
     memset(F, 0, sizeof(*F));
 }
 
+// Claims a pair (i, j) for symbol processing if not previously visited.
+static inline GrB_Info cfl_frontier_claim_pair(PathsView *fast_paths, int32_t A,
+                                               GrB_Index i, GrB_Index j, GrB_Index pos,
+                                               CFL_Frontier *F) {
+    PathsView *v = &fast_paths[A];
+    if (!v->open || pos >= v->nnz || !v->visited) {
+        return GrB_INVALID_INDEX;
+    }
+    if (cfl_bit_test_and_set(v->visited, pos)) {
+        return GrB_SUCCESS;
+    }
+
+    CFL_PairQueue *queue = &F->q[A];
+    if (queue->n == 0) {
+        F->active[F->active_count++] = A;
+    }
+    return cfl_pair_queue_push(queue, (CFL_VertexPair){i, j});
+}
+
+// --- HyperCSR PathsView & CFL_RowPresence ---
+
 static GrB_Info paths_view_close(PathsView *v) {
     if (!v || !v->open) {
         return GrB_SUCCESS;
@@ -358,7 +391,7 @@ static GrB_Info paths_view_close(PathsView *v) {
 
 // Builds a bucket index for rapid row lookup inside sparse matrices.
 static GrB_Info paths_view_build_buckets(PathsView *v, GrB_Index n) {
-    if (v->nvec < 32) {
+    if (v->nvec < MIN_VECS_FOR_BUCKETS) {
         return GrB_SUCCESS;
     }
 
@@ -374,8 +407,7 @@ static GrB_Info paths_view_build_buckets(PathsView *v, GrB_Index n) {
     }
 
     GrB_Index nb = (n >> shift) + 1;
-    GrB_Info info =
-        LAGraph_Malloc((void **)&v->bstart, nb + 1, sizeof(GrB_Index), NULL);
+    GrB_Info info = LAGraph_Malloc((void **)&v->bstart, nb + 1, sizeof(GrB_Index), NULL);
     if (info != GrB_SUCCESS) {
         return info;
     }
@@ -419,8 +451,8 @@ static GrB_Info paths_view_open(PathsView *v, GrB_Matrix mat, GrB_Index n,
     v->nnz = (v->Ap && v->nvec) ? v->Ap[v->nvec] : 0;
 
     if (make_visited && v->nnz > 0) {
-        info = LAGraph_Calloc((void **)&v->visited, (v->nnz + 63) / 64,
-                              sizeof(uint64_t), NULL);
+        info = LAGraph_Calloc((void **)&v->visited, (v->nnz + 63) / 64, sizeof(uint64_t),
+                              NULL);
         if (info != GrB_SUCCESS) {
             paths_view_close(v);
             return info;
@@ -521,33 +553,7 @@ static inline bool paths_view_find_elem(const PathsView *v, GrB_Index row_idx,
     return paths_view_find_col_in_range(v, start, end, col_idx, out_idx);
 }
 
-static inline bool cfl_bit_test_and_set(uint64_t *visited, GrB_Index p) {
-    uint64_t m = UINT64_C(1) << (p & 63);
-    bool old = (visited[p >> 6] & m) != 0;
-    visited[p >> 6] |= m;
-    return old;
-}
-
-// Claims a pair (i, j) for symbol processing if not previously visited.
-static inline GrB_Info cfl_frontier_claim_pair(PathsView *fast_paths, int32_t A,
-                                               GrB_Index i, GrB_Index j, GrB_Index pos,
-                                               CFL_Frontier *F) {
-    PathsView *v = &fast_paths[A];
-    if (!v->open || pos >= v->nnz || !v->visited) {
-        return GrB_INVALID_INDEX;
-    }
-    if (cfl_bit_test_and_set(v->visited, pos)) {
-        return GrB_SUCCESS;
-    }
-
-    CFL_PairQueue *queue = &F->q[A];
-    if (queue->n == 0) {
-        F->active[F->active_count++] = A;
-    }
-    return cfl_pair_queue_push(queue, (CFL_VertexPair){i, j});
-}
-
-static GrB_Info init_row_presence(RowPresence *rp, const PathsView *fast_paths,
+static GrB_Info init_row_presence(CFL_RowPresence *rp, const PathsView *fast_paths,
                                   size_t symbols_amount, GrB_Index n) {
     memset(rp, 0, sizeof(*rp));
     if (symbols_amount == 0 || n == 0) {
@@ -581,7 +587,7 @@ static GrB_Info init_row_presence(RowPresence *rp, const PathsView *fast_paths,
     return GrB_SUCCESS;
 }
 
-static inline bool row_presence_has(const RowPresence *rp, int32_t symbol,
+static inline bool row_presence_has(const CFL_RowPresence *rp, int32_t symbol,
                                     GrB_Index row) {
     if (!rp->bits) {
         return true;
@@ -591,13 +597,15 @@ static inline bool row_presence_has(const RowPresence *rp, int32_t symbol,
     return (rp->bits[row * rp->words + word_offset] & mask) != 0;
 }
 
-static void free_row_presence(RowPresence *rp) {
+static void free_row_presence(CFL_RowPresence *rp) {
     if (!rp) {
         return;
     }
     LAGraph_Free((void **)&rp->bits, NULL);
     memset(rp, 0, sizeof(*rp));
 }
+
+// --- Grammar Rule Indexing (Binary & Terminal) ---
 
 static int cfl_compare_binary_rules(const void *pa, const void *pb) {
     const BinRule *a = pa;
@@ -611,7 +619,7 @@ static int cfl_compare_binary_rules(const void *pa, const void *pb) {
     return 0;
 }
 
-static GrB_Info build_binary_index(BinaryIndex *bi, const CFL_triple *triples,
+static GrB_Info build_binary_index(BinaryIndex *bi, const CFL_Triple *triples,
                                    size_t triples_count, size_t symbols_amount) {
     memset(bi, 0, sizeof(*bi));
     GrB_Info info =
@@ -632,8 +640,7 @@ static GrB_Info build_binary_index(BinaryIndex *bi, const CFL_triple *triples,
     }
 
     size_t total = bi->offset[symbols_amount];
-    info =
-        LAGraph_Malloc((void **)&bi->rules, total ? total : 1, sizeof(BinRule), NULL);
+    info = LAGraph_Malloc((void **)&bi->rules, total ? total : 1, sizeof(BinRule), NULL);
     if (info != GrB_SUCCESS) {
         LAGraph_Free((void **)&bi->offset, NULL);
         return info;
@@ -717,8 +724,7 @@ static GrB_Info build_term_index(TermIndex *ti, const CFL_TermRule *terminal_rul
     }
 
     size_t total = ti->offset[symbols_amount];
-    info =
-        LAGraph_Malloc((void **)&ti->rules, total ? total : 1, sizeof(TermRule), NULL);
+    info = LAGraph_Malloc((void **)&ti->rules, total ? total : 1, sizeof(TermRule), NULL);
     if (info != GrB_SUCCESS) {
         LAGraph_Free((void **)&ti->offset, NULL);
         return info;
@@ -774,6 +780,8 @@ static void free_term_index(TermIndex *ti) {
     memset(ti, 0, sizeof(*ti));
 }
 
+// --- Output Edge Buffer & Matrix Assembly ---
+
 static GrB_Info cfl_edge_append(CFL_EdgeBuffer *b, GrB_Index i, GrB_Index j) {
     if (b->n == b->cap) {
         size_t nc = cfl_grow_capacity(b->cap, b->n + 1);
@@ -819,12 +827,190 @@ static GrB_Info cfl_build_edge_matrix(GrB_Matrix *out, GrB_Index n,
     return info;
 }
 
-// Core worklist algorithm performing BFS level processing, gallop-based joins, and rule
-// evaluations.
+// --- Core BFS Worklist Algorithm ---
+
+// Initializes the starting BFS frontier from either all non-diagonal entries of
+// R[start_nonterm] or the intersection with the explicit `pairs` mask.
+static GrB_Info cfl_seed_frontier(PathsView *fast_paths, size_t start_nonterm,
+                                  GrB_Index n, GrB_Matrix pairs, CFL_Frontier *cur) {
+    PathsView *start_view = &fast_paths[start_nonterm];
+
+    if (pairs == NULL) {
+        if (!start_view->open) {
+            return GrB_SUCCESS;
+        }
+        for (GrB_Index h = 0; h < start_view->nvec; h++) {
+            GrB_Index i = start_view->Ah[h];
+            for (GrB_Index pos = start_view->Ap[h]; pos < start_view->Ap[h + 1]; pos++) {
+                GrB_Index j = start_view->Aj[pos];
+                if (i == j) {
+                    continue;
+                }
+                GrB_Info info = cfl_frontier_claim_pair(
+                    fast_paths, (int32_t)start_nonterm, i, j, pos, cur);
+                if (info != GrB_SUCCESS) {
+                    return info;
+                }
+            }
+        }
+        return GrB_SUCCESS;
+    }
+
+    GrB_Index nz = 0;
+    GrB_Info info = GrB_Matrix_nvals(&nz, pairs);
+    if (info != GrB_SUCCESS) {
+        return info;
+    }
+
+    GrB_Index *pair_rows = NULL;
+    GrB_Index *pair_cols = NULL;
+    bool *pair_vals = NULL;
+    GrB_Index alloc_nz = nz ? nz : 1;
+
+    info = LAGraph_Malloc((void **)&pair_rows, alloc_nz, sizeof(GrB_Index), NULL);
+    if (info != GrB_SUCCESS) {
+        goto seed_cleanup;
+    }
+    info = LAGraph_Malloc((void **)&pair_cols, alloc_nz, sizeof(GrB_Index), NULL);
+    if (info != GrB_SUCCESS) {
+        goto seed_cleanup;
+    }
+    info = LAGraph_Malloc((void **)&pair_vals, alloc_nz, sizeof(bool), NULL);
+    if (info != GrB_SUCCESS) {
+        goto seed_cleanup;
+    }
+
+    info = GrB_Matrix_extractTuples_BOOL(pair_rows, pair_cols, pair_vals, &nz, pairs);
+    if (info != GrB_SUCCESS) {
+        goto seed_cleanup;
+    }
+
+    for (GrB_Index z = 0; z < nz; z++) {
+        if (pair_vals[z] && pair_rows[z] < n && pair_cols[z] < n) {
+            GrB_Index pos;
+            if (paths_view_find_elem(start_view, pair_rows[z], pair_cols[z], &pos)) {
+                info = cfl_frontier_claim_pair(fast_paths, (int32_t)start_nonterm,
+                                               pair_rows[z], pair_cols[z], pos, cur);
+                if (info != GrB_SUCCESS) {
+                    goto seed_cleanup;
+                }
+            }
+        }
+    }
+
+seed_cleanup:
+    LAGraph_Free((void **)&pair_rows, NULL);
+    LAGraph_Free((void **)&pair_cols, NULL);
+    LAGraph_Free((void **)&pair_vals, NULL);
+    return info;
+}
+
+// Evaluates terminal rules A -> a for source group (A, i) against sorted
+// target columns `target_cols[0..m-1]`, recording matched graph edges.
+static GrB_Info cfl_process_terminal_rules(const TermIndex *term_idx,
+                                           const PathsView *adj_views, CFL_EdgeBuffer *eb,
+                                           int32_t A, GrB_Index i,
+                                           const GrB_Index *target_cols, size_t m) {
+    size_t t_begin = term_idx->offset[A];
+    size_t t_end = term_idx->offset[A + 1];
+
+    for (size_t z = t_begin; z < t_end; z++) {
+        int32_t a_sym = term_idx->rules[z].a;
+        const PathsView *v_term = &adj_views[a_sym];
+        GrB_Index l_term, h_term;
+
+        if (!paths_view_find_row_range(v_term, i, &l_term, &h_term)) {
+            continue;
+        }
+
+        size_t a_idx = 0;
+        GrB_Index q = l_term;
+        while (cfl_gallop_next_match(target_cols, m, &a_idx, v_term->Aj, h_term, &q)) {
+            GrB_Info info = cfl_edge_append(&eb[a_sym], i, target_cols[a_idx]);
+            if (info != GrB_SUCCESS) {
+                return info;
+            }
+            a_idx++;
+            q++;
+        }
+    }
+
+    return GrB_SUCCESS;
+}
+
+// Evaluates binary rules A -> B C for source group (A, i) against sorted
+// target columns `target_cols[0..m-1]`, claiming witness pairs into `next`.
+static GrB_Info cfl_process_binary_rules(const BinaryIndex *bin_idx,
+                                         const CFL_RowPresence *rp, PathsView *fast_paths,
+                                         int32_t A, GrB_Index i,
+                                         const GrB_Index *target_cols, size_t m,
+                                         CFL_Frontier *next) {
+    size_t r_begin = bin_idx->offset[A];
+    size_t r_end = bin_idx->offset[A + 1];
+    size_t r = r_begin;
+
+    while (r < r_end) {
+        int32_t B = bin_idx->rules[r].B;
+        size_t r_b_end = r + 1;
+        while (r_b_end < r_end && bin_idx->rules[r_b_end].B == B) {
+            r_b_end++;
+        }
+
+        if (row_presence_has(rp, B, i)) {
+            PathsView *v_b = &fast_paths[B];
+            GrB_Index l_b, h_b;
+
+            if (paths_view_find_row_range(v_b, i, &l_b, &h_b)) {
+                for (GrB_Index p_b = l_b; p_b < h_b; p_b++) {
+                    GrB_Index k = v_b->Aj[p_b];
+                    bool hit_b = false;
+
+                    for (size_t sub_r = r; sub_r < r_b_end; sub_r++) {
+                        int32_t C = bin_idx->rules[sub_r].C;
+                        PathsView *v_c = &fast_paths[C];
+                        GrB_Index l_c, h_c;
+
+                        if (!paths_view_find_row_range(v_c, k, &l_c, &h_c)) {
+                            continue;
+                        }
+
+                        size_t a_idx = 0;
+                        GrB_Index q = l_c;
+                        while (cfl_gallop_next_match(target_cols, m, &a_idx, v_c->Aj, h_c,
+                                                     &q)) {
+                            GrB_Info info = cfl_frontier_claim_pair(
+                                fast_paths, C, k, target_cols[a_idx], q, next);
+                            if (info != GrB_SUCCESS) {
+                                return info;
+                            }
+                            hit_b = true;
+                            a_idx++;
+                            q++;
+                        }
+                    }
+
+                    if (hit_b) {
+                        GrB_Info info =
+                            cfl_frontier_claim_pair(fast_paths, B, i, k, p_b, next);
+                        if (info != GrB_SUCCESS) {
+                            return info;
+                        }
+                    }
+                }
+            }
+        }
+        r = r_b_end;
+    }
+
+    return GrB_SUCCESS;
+}
+
+// Core worklist algorithm performing BFS level processing, gallop-based joins,
+// and rule evaluations.
 static GrB_Info extract_edges_worklist(GrB_Matrix *edges, const GrB_Matrix *R,
                                        const GrB_Matrix *adj_matrices,
                                        size_t symbols_amount, GrB_Index n,
-                                       size_t start_nonterm, const CFL_triple *triples,
+                                       size_t start_nonterm, const CFL_Triple *triples,
                                        size_t triples_count,
                                        const CFL_TermRule *terminal_rules,
                                        size_t terminal_count, GrB_Matrix pairs) {
@@ -832,22 +1018,20 @@ static GrB_Info extract_edges_worklist(GrB_Matrix *edges, const GrB_Matrix *R,
     PathsView *fast_paths = NULL;
     PathsView *adj_views = NULL;
     CFL_EdgeBuffer *eb = NULL;
-    RowPresence rp = {0};
+    CFL_RowPresence rp = {0};
     BinaryIndex bin_idx = {0};
     TermIndex term_idx = {0};
     CFL_Frontier cur = {0}, next = {0};
     CFL_PairQueue tmp_sort_queue = {0};
     GrB_Index *target_cols_buffer = NULL;
     size_t target_cols_cap = 0;
-    GrB_Index *pair_rows = NULL, *pair_cols = NULL;
-    bool *pair_vals = NULL;
-    GrB_Index nz = 0;
 
     if (!edges || !R || !adj_matrices || start_nonterm >= symbols_amount) {
         return GrB_NULL_POINTER;
     }
 
-    info = LAGraph_Calloc((void **)&fast_paths, symbols_amount, sizeof(*fast_paths), NULL);
+    info =
+        LAGraph_Calloc((void **)&fast_paths, symbols_amount, sizeof(*fast_paths), NULL);
     if (info != GrB_SUCCESS) {
         goto cleanup;
     }
@@ -903,63 +1087,9 @@ static GrB_Info extract_edges_worklist(GrB_Matrix *edges, const GrB_Matrix *R,
         goto cleanup;
     }
 
-    // Initialization of starting states for the BFS frontier
-    if (pairs == NULL) {
-        PathsView *s = &fast_paths[start_nonterm];
-        if (s->open) {
-            for (GrB_Index h = 0; h < s->nvec; h++) {
-                GrB_Index i = s->Ah[h];
-                for (GrB_Index pos = s->Ap[h]; pos < s->Ap[h + 1]; pos++) {
-                    GrB_Index j = s->Aj[pos];
-                    if (i == j) {
-                        continue;
-                    }
-                    info = cfl_frontier_claim_pair(fast_paths, (int32_t)start_nonterm, i,
-                                                   j, pos, &cur);
-                    if (info != GrB_SUCCESS) {
-                        goto cleanup;
-                    }
-                }
-            }
-        }
-    } else {
-        info = GrB_Matrix_nvals(&nz, pairs);
-        if (info != GrB_SUCCESS) {
-            goto cleanup;
-        }
-
-        GrB_Index alloc_nz = nz ? nz : 1;
-        info = LAGraph_Malloc((void **)&pair_rows, alloc_nz, sizeof(GrB_Index), NULL);
-        if (info != GrB_SUCCESS) {
-            goto cleanup;
-        }
-        info = LAGraph_Malloc((void **)&pair_cols, alloc_nz, sizeof(GrB_Index), NULL);
-        if (info != GrB_SUCCESS) {
-            goto cleanup;
-        }
-        info = LAGraph_Malloc((void **)&pair_vals, alloc_nz, sizeof(bool), NULL);
-        if (info != GrB_SUCCESS) {
-            goto cleanup;
-        }
-
-        info = GrB_Matrix_extractTuples_BOOL(pair_rows, pair_cols, pair_vals, &nz, pairs);
-        if (info != GrB_SUCCESS) {
-            goto cleanup;
-        }
-
-        PathsView *s = &fast_paths[start_nonterm];
-        for (GrB_Index z = 0; z < nz; z++) {
-            if (pair_vals[z] && pair_rows[z] < n && pair_cols[z] < n) {
-                GrB_Index pos;
-                if (paths_view_find_elem(s, pair_rows[z], pair_cols[z], &pos)) {
-                    info = cfl_frontier_claim_pair(fast_paths, (int32_t)start_nonterm,
-                                                   pair_rows[z], pair_cols[z], pos, &cur);
-                    if (info != GrB_SUCCESS) {
-                        goto cleanup;
-                    }
-                }
-            }
-        }
+    info = cfl_seed_frontier(fast_paths, start_nonterm, n, pairs, &cur);
+    if (info != GrB_SUCCESS) {
+        goto cleanup;
     }
 
     // Level-by-level processing of the frontier (BFS loop)
@@ -1014,102 +1144,16 @@ static GrB_Info extract_edges_worklist(GrB_Matrix *edges, const GrB_Matrix *R,
                     target_cols_buffer[k] = qa->v[idx + k].dst_node;
                 }
 
-                // 1. Terminal rules processing for group (A, i) using galloping
-                // intersection
-                size_t t_begin = term_idx.offset[A];
-                size_t t_end = term_idx.offset[A + 1];
-                for (size_t z = t_begin; z < t_end; z++) {
-                    int32_t a_sym = term_idx.rules[z].a;
-                    PathsView *vTerm = &adj_views[a_sym];
-                    GrB_Index lTerm, hTerm;
-                    if (paths_view_find_row_range(vTerm, i, &lTerm, &hTerm)) {
-                        size_t a_idx = 0;
-                        GrB_Index q = lTerm;
-                        const GrB_Index *Aj_term = vTerm->Aj;
-                        while (a_idx < m && q < hTerm) {
-                            if (target_cols_buffer[a_idx] < Aj_term[q]) {
-                                a_idx = cfl_gallop_search(target_cols_buffer, a_idx, m,
-                                                          Aj_term[q]);
-                            } else if (Aj_term[q] < target_cols_buffer[a_idx]) {
-                                q = cfl_gallop_search(Aj_term, q, hTerm,
-                                                      target_cols_buffer[a_idx]);
-                            } else {
-                                info = cfl_edge_append(&eb[a_sym], i,
-                                                       target_cols_buffer[a_idx]);
-                                if (info != GrB_SUCCESS) {
-                                    goto cleanup;
-                                }
-                                a_idx++;
-                                q++;
-                            }
-                        }
-                    }
+                info = cfl_process_terminal_rules(&term_idx, adj_views, eb, A, i,
+                                                  target_cols_buffer, m);
+                if (info != GrB_SUCCESS) {
+                    goto cleanup;
                 }
 
-                // 2. Binary non-terminal rules processing for group (A, i)
-                size_t r_begin = bin_idx.offset[A];
-                size_t r_end = bin_idx.offset[A + 1];
-                size_t r = r_begin;
-
-                while (r < r_end) {
-                    int32_t B = bin_idx.rules[r].B;
-                    size_t r_b_end = r + 1;
-                    while (r_b_end < r_end && bin_idx.rules[r_b_end].B == B) {
-                        r_b_end++;
-                    }
-
-                    if (row_presence_has(&rp, B, i)) {
-                        PathsView *vB = &fast_paths[B];
-                        GrB_Index lB, hB;
-                        if (paths_view_find_row_range(vB, i, &lB, &hB)) {
-                            for (GrB_Index pB = lB; pB < hB; pB++) {
-                                GrB_Index k = vB->Aj[pB];
-                                bool hitB = false;
-
-                                for (size_t sub_r = r; sub_r < r_b_end; sub_r++) {
-                                    int32_t C = bin_idx.rules[sub_r].C;
-                                    PathsView *vC = &fast_paths[C];
-                                    GrB_Index lC, hC;
-                                    if (!paths_view_find_row_range(vC, k, &lC, &hC)) {
-                                        continue;
-                                    }
-
-                                    size_t a_idx = 0;
-                                    GrB_Index q = lC;
-                                    const GrB_Index *Aj_C = vC->Aj;
-
-                                    while (a_idx < m && q < hC) {
-                                        if (target_cols_buffer[a_idx] < Aj_C[q]) {
-                                            a_idx = cfl_gallop_search(target_cols_buffer,
-                                                                      a_idx, m, Aj_C[q]);
-                                        } else if (Aj_C[q] < target_cols_buffer[a_idx]) {
-                                            q = cfl_gallop_search(
-                                                Aj_C, q, hC, target_cols_buffer[a_idx]);
-                                        } else {
-                                            info = cfl_frontier_claim_pair(
-                                                fast_paths, C, k,
-                                                target_cols_buffer[a_idx], q, &next);
-                                            if (info != GrB_SUCCESS) {
-                                                goto cleanup;
-                                            }
-                                            hitB = true;
-                                            a_idx++;
-                                            q++;
-                                        }
-                                    }
-                                }
-
-                                if (hitB) {
-                                    info = cfl_frontier_claim_pair(fast_paths, B, i, k,
-                                                                   pB, &next);
-                                    if (info != GrB_SUCCESS) {
-                                        goto cleanup;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    r = r_b_end;
+                info = cfl_process_binary_rules(&bin_idx, &rp, fast_paths, A, i,
+                                                target_cols_buffer, m, &next);
+                if (info != GrB_SUCCESS) {
+                    goto cleanup;
                 }
 
                 idx = end;
@@ -1165,12 +1209,48 @@ cleanup:
     cfl_frontier_free(&next, symbols_amount);
     LAGraph_Free((void **)&tmp_sort_queue.v, NULL);
     LAGraph_Free((void **)&target_cols_buffer, NULL);
-    LAGraph_Free((void **)&pair_rows, NULL);
-    LAGraph_Free((void **)&pair_cols, NULL);
-    LAGraph_Free((void **)&pair_vals, NULL);
 
     return info;
 }
+
+// Resolves pattern role IDs based on mask, rows, columns, and index offsets.
+static inline int32_t pat_role_id(const LAGraph_Pat_role *role, int64_t mask,
+                                  int64_t qrow, int64_t qcol, int64_t idx) {
+    if (role->kind == LAGraph_PAT_SYM_PLAIN) {
+        return role->base + (int32_t)idx;
+    }
+    return role->base + (int32_t)(mask * role->mask_stride + qrow * role->qrow_stride +
+                                  qcol * role->qcol_stride + idx);
+}
+
+#define LG_FREE_WORK                                                                     \
+    do {                                                                                 \
+        LAGraph_Free((void **)&new_rules, NULL);                                         \
+        LAGraph_Free((void **)&triples, NULL);                                           \
+        LAGraph_Free((void **)&terminal_rules, NULL);                                    \
+    } while (0)
+
+// Validates and appends a binary CFL triple into the dynamically resizing triples buffer.
+#define EMIT(pa, pb, pc)                                                                 \
+    do {                                                                                 \
+        int32_t a_ = (pa), b_ = (pb), c_ = (pc);                                         \
+        if (a_ >= 0 && b_ >= 0 && c_ >= 0 && (size_t)a_ < symbols_amount &&              \
+            (size_t)b_ < symbols_amount && (size_t)c_ < symbols_amount &&                \
+            reach_matrices[a_] != NULL && reach_matrices[b_] != NULL &&                  \
+            reach_matrices[c_] != NULL) {                                                \
+            if (triples_count == triples_cap) {                                          \
+                size_t ncap = triples_cap ? 2 * triples_cap : 64;                        \
+                if (ncap < triples_cap || ncap > SIZE_MAX / sizeof(CFL_Triple)) {        \
+                    info = GrB_OUT_OF_MEMORY;                                            \
+                    goto cleanup;                                                        \
+                }                                                                        \
+                LG_TRY(LAGraph_Realloc((void **)&triples, ncap, triples_cap,             \
+                                       sizeof(CFL_Triple), msg));                        \
+                triples_cap = ncap;                                                      \
+            }                                                                            \
+            triples[triples_count++] = (CFL_Triple){a_, b_, c_};                         \
+        }                                                                                \
+    } while (0)
 
 // Main entry point for advanced Context-Free Language edge extraction.
 GrB_Info LAGraph_CFL_extract_edges(GrB_Matrix *edges, const GrB_Matrix *reach_matrices,
@@ -1183,7 +1263,7 @@ GrB_Info LAGraph_CFL_extract_edges(GrB_Matrix *edges, const GrB_Matrix *reach_ma
 
     LAGraph_rule_EWCNF *new_rules = NULL;
     size_t new_rules_count = 0;
-    CFL_triple *triples = NULL;
+    CFL_Triple *triples = NULL;
     size_t triples_count = 0, triples_cap = 0;
     CFL_TermRule *terminal_rules = NULL;
     size_t terminal_count = 0;
@@ -1376,8 +1456,7 @@ GrB_Info LAGraph_CFL_extract_edges(GrB_Matrix *edges, const GrB_Matrix *reach_ma
         EMIT(bin_rule.nonterm, bin_rule.prod_A, bin_rule.prod_B);
     }
 
-    LG_TRY(LAGraph_Calloc((void **)&terminal_rules,
-                          new_rules_count ? new_rules_count : 1,
+    LG_TRY(LAGraph_Calloc((void **)&terminal_rules, new_rules_count ? new_rules_count : 1,
                           sizeof(CFL_TermRule), msg));
 
     for (size_t i = 0; i < new_rules_count; i++) {
