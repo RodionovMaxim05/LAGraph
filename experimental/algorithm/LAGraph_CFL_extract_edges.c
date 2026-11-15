@@ -36,8 +36,8 @@
 #define LG_FREE_WORK                                                                     \
     do {                                                                                 \
         LAGraph_Free((void **)&new_rules, NULL);                                         \
-        free(triples);                                                                   \
-        triples = NULL;                                                                  \
+        LAGraph_Free((void **)&triples, NULL);                                           \
+        LAGraph_Free((void **)&terminal_rules, NULL);                                    \
     } while (0)
 
 // Binary rule A -> B C
@@ -96,12 +96,8 @@ static inline int32_t pat_role_id(const LAGraph_Pat_role *role, int64_t mask,
                     info = GrB_OUT_OF_MEMORY;                                            \
                     goto cleanup;                                                        \
                 }                                                                        \
-                CFL_triple *tmp_ = realloc(triples, ncap * sizeof(CFL_triple));          \
-                if (tmp_ == NULL) {                                                      \
-                    info = GrB_OUT_OF_MEMORY;                                            \
-                    goto cleanup;                                                        \
-                }                                                                        \
-                triples = tmp_;                                                          \
+                LG_TRY(LAGraph_Realloc((void **)&triples, ncap, triples_cap,             \
+                                       sizeof(CFL_triple), msg));                        \
                 triples_cap = ncap;                                                      \
             }                                                                            \
             triples[triples_count++] = (CFL_triple){a_, b_, c_};                         \
@@ -201,11 +197,11 @@ static inline GrB_Info cfl_pair_queue_push(CFL_PairQueue *q, CFL_VertexPair pair
         if (nc < q->cap || nc > SIZE_MAX / sizeof(CFL_VertexPair)) {
             return GrB_OUT_OF_MEMORY;
         }
-        CFL_VertexPair *p = realloc(q->v, nc * sizeof(CFL_VertexPair));
-        if (!p) {
-            return GrB_OUT_OF_MEMORY;
+        GrB_Info info =
+            LAGraph_Realloc((void **)&q->v, nc, q->cap, sizeof(CFL_VertexPair), NULL);
+        if (info != GrB_SUCCESS) {
+            return info;
         }
-        q->v = p;
         q->cap = nc;
     }
     q->v[q->n++] = pair;
@@ -244,11 +240,11 @@ static GrB_Info cfl_sort_pair_queue(CFL_PairQueue *q, CFL_PairQueue *tmp) {
     GrB_Index diff[2] = {or_dst ^ and_dst,
                          or_src ^ and_src}; // 0 = dst_node, 1 = src_node
     if (tmp->cap < n) {
-        CFL_VertexPair *p = realloc(tmp->v, n * sizeof(CFL_VertexPair));
-        if (!p) {
-            return GrB_OUT_OF_MEMORY;
+        GrB_Info info =
+            LAGraph_Realloc((void **)&tmp->v, n, tmp->cap, sizeof(CFL_VertexPair), NULL);
+        if (info != GrB_SUCCESS) {
+            return info;
         }
-        tmp->v = p;
         tmp->cap = n;
     }
 
@@ -320,13 +316,16 @@ static GrB_Info cfl_sort_pair_queue(CFL_PairQueue *q, CFL_PairQueue *tmp) {
 
 static GrB_Info cfl_frontier_init(CFL_Frontier *F, size_t symbols_amount) {
     memset(F, 0, sizeof(*F));
-    F->q = calloc(symbols_amount, sizeof(CFL_PairQueue));
-    F->active = malloc(symbols_amount * sizeof(int32_t));
-    if (!F->q || !F->active) {
-        free(F->q);
-        free(F->active);
+    GrB_Info info =
+        LAGraph_Calloc((void **)&F->q, symbols_amount, sizeof(CFL_PairQueue), NULL);
+    if (info != GrB_SUCCESS) {
+        return info;
+    }
+    info = LAGraph_Malloc((void **)&F->active, symbols_amount, sizeof(int32_t), NULL);
+    if (info != GrB_SUCCESS) {
+        LAGraph_Free((void **)&F->q, NULL);
         memset(F, 0, sizeof(*F));
-        return GrB_OUT_OF_MEMORY;
+        return info;
     }
     return GrB_SUCCESS;
 }
@@ -336,11 +335,11 @@ static void cfl_frontier_free(CFL_Frontier *F, size_t symbols_amount) {
         return;
     if (F->q) {
         for (size_t a = 0; a < symbols_amount; a++) {
-            free(F->q[a].v);
+            LAGraph_Free((void **)&F->q[a].v, NULL);
         }
-        free(F->q);
+        LAGraph_Free((void **)&F->q, NULL);
     }
-    free(F->active);
+    LAGraph_Free((void **)&F->active, NULL);
     memset(F, 0, sizeof(*F));
 }
 
@@ -351,8 +350,8 @@ static GrB_Info paths_view_close(PathsView *v) {
     GrB_Info info = GxB_Matrix_pack_HyperCSR(
         v->mat, &v->Ap, &v->Ah, &v->Aj, (void **)&v->Ax, v->Ap_size, v->Ah_size,
         v->Aj_size, v->Ax_size, v->iso, v->nvec, false, NULL);
-    free(v->visited);
-    free(v->bstart);
+    LAGraph_Free((void **)&v->visited, NULL);
+    LAGraph_Free((void **)&v->bstart, NULL);
     memset(v, 0, sizeof(*v));
     return info;
 }
@@ -375,9 +374,10 @@ static GrB_Info paths_view_build_buckets(PathsView *v, GrB_Index n) {
     }
 
     GrB_Index nb = (n >> shift) + 1;
-    v->bstart = malloc((nb + 1) * sizeof(uint32_t));
-    if (!v->bstart) {
-        return GrB_OUT_OF_MEMORY;
+    GrB_Info info =
+        LAGraph_Malloc((void **)&v->bstart, (size_t)(nb + 1), sizeof(uint32_t), NULL);
+    if (info != GrB_SUCCESS) {
+        return info;
     }
 
     v->shift = shift;
@@ -419,10 +419,11 @@ static GrB_Info paths_view_open(PathsView *v, GrB_Matrix mat, GrB_Index n,
     v->nnz = (v->Ap && v->nvec) ? v->Ap[v->nvec] : 0;
 
     if (make_visited && v->nnz > 0) {
-        v->visited = calloc((size_t)((v->nnz + 63) / 64), sizeof(uint64_t));
-        if (!v->visited) {
+        info = LAGraph_Calloc((void **)&v->visited, (size_t)((v->nnz + 63) / 64),
+                              sizeof(uint64_t), NULL);
+        if (info != GrB_SUCCESS) {
             paths_view_close(v);
-            return GrB_OUT_OF_MEMORY;
+            return info;
         }
     }
 
@@ -554,9 +555,10 @@ static GrB_Info init_row_presence(RowPresence *rp, const PathsView *fast_paths,
     }
 
     rp->words = (symbols_amount + 63) / 64;
-    rp->bits = calloc((size_t)n * rp->words, sizeof(uint64_t));
-    if (!rp->bits) {
-        return GrB_OUT_OF_MEMORY;
+    GrB_Info info =
+        LAGraph_Calloc((void **)&rp->bits, (size_t)n * rp->words, sizeof(uint64_t), NULL);
+    if (info != GrB_SUCCESS) {
+        return info;
     }
 
     for (size_t a = 0; a < symbols_amount; a++) {
@@ -593,7 +595,7 @@ static void free_row_presence(RowPresence *rp) {
     if (!rp) {
         return;
     }
-    free(rp->bits);
+    LAGraph_Free((void **)&rp->bits, NULL);
     memset(rp, 0, sizeof(*rp));
 }
 
@@ -612,9 +614,10 @@ static int cfl_compare_binary_rules(const void *pa, const void *pb) {
 static GrB_Info build_binary_index(BinaryIndex *bi, const CFL_triple *triples,
                                    size_t triples_count, size_t symbols_amount) {
     memset(bi, 0, sizeof(*bi));
-    bi->offset = calloc(symbols_amount + 1, sizeof(size_t));
-    if (!bi->offset) {
-        return GrB_OUT_OF_MEMORY;
+    GrB_Info info =
+        LAGraph_Calloc((void **)&bi->offset, symbols_amount + 1, sizeof(size_t), NULL);
+    if (info != GrB_SUCCESS) {
+        return info;
     }
 
     for (size_t z = 0; z < triples_count; z++) {
@@ -629,19 +632,21 @@ static GrB_Info build_binary_index(BinaryIndex *bi, const CFL_triple *triples,
     }
 
     size_t total = bi->offset[symbols_amount];
-    bi->rules = malloc((total ? total : 1) * sizeof(BinRule));
-    if (!bi->rules) {
-        free(bi->offset);
-        bi->offset = NULL;
-        return GrB_OUT_OF_MEMORY;
+    info =
+        LAGraph_Malloc((void **)&bi->rules, total ? total : 1, sizeof(BinRule), NULL);
+    if (info != GrB_SUCCESS) {
+        LAGraph_Free((void **)&bi->offset, NULL);
+        return info;
     }
 
-    size_t *cursor = malloc((symbols_amount ? symbols_amount : 1) * sizeof(size_t));
-    if (!cursor) {
-        free(bi->rules);
-        free(bi->offset);
+    size_t *cursor = NULL;
+    info = LAGraph_Malloc((void **)&cursor, symbols_amount ? symbols_amount : 1,
+                          sizeof(size_t), NULL);
+    if (info != GrB_SUCCESS) {
+        LAGraph_Free((void **)&bi->rules, NULL);
+        LAGraph_Free((void **)&bi->offset, NULL);
         memset(bi, 0, sizeof(*bi));
-        return GrB_OUT_OF_MEMORY;
+        return info;
     }
     memcpy(cursor, bi->offset, symbols_amount * sizeof(size_t));
 
@@ -651,7 +656,7 @@ static GrB_Info build_binary_index(BinaryIndex *bi, const CFL_triple *triples,
             bi->rules[cursor[A]++] = (BinRule){triples[z].B, triples[z].C};
         }
     }
-    free(cursor);
+    LAGraph_Free((void **)&cursor, NULL);
 
     size_t write_pos = 0;
     for (size_t a = 0; a < symbols_amount; a++) {
@@ -680,8 +685,8 @@ static void free_binary_index(BinaryIndex *bi) {
     if (!bi) {
         return;
     }
-    free(bi->rules);
-    free(bi->offset);
+    LAGraph_Free((void **)&bi->rules, NULL);
+    LAGraph_Free((void **)&bi->offset, NULL);
     memset(bi, 0, sizeof(*bi));
 }
 
@@ -694,9 +699,10 @@ static int compare_term_rules(const void *pa, const void *pb) {
 static GrB_Info build_term_index(TermIndex *ti, const CFL_TermRule *terminal_rules,
                                  size_t terminal_count, size_t symbols_amount) {
     memset(ti, 0, sizeof(*ti));
-    ti->offset = calloc(symbols_amount + 1, sizeof(size_t));
-    if (!ti->offset) {
-        return GrB_OUT_OF_MEMORY;
+    GrB_Info info =
+        LAGraph_Calloc((void **)&ti->offset, symbols_amount + 1, sizeof(size_t), NULL);
+    if (info != GrB_SUCCESS) {
+        return info;
     }
 
     for (size_t z = 0; z < terminal_count; z++) {
@@ -711,19 +717,21 @@ static GrB_Info build_term_index(TermIndex *ti, const CFL_TermRule *terminal_rul
     }
 
     size_t total = ti->offset[symbols_amount];
-    ti->rules = malloc((total ? total : 1) * sizeof(TermRule));
-    if (!ti->rules) {
-        free(ti->offset);
-        ti->offset = NULL;
-        return GrB_OUT_OF_MEMORY;
+    info =
+        LAGraph_Malloc((void **)&ti->rules, total ? total : 1, sizeof(TermRule), NULL);
+    if (info != GrB_SUCCESS) {
+        LAGraph_Free((void **)&ti->offset, NULL);
+        return info;
     }
 
-    size_t *cursor = malloc((symbols_amount ? symbols_amount : 1) * sizeof(size_t));
-    if (!cursor) {
-        free(ti->rules);
-        free(ti->offset);
+    size_t *cursor = NULL;
+    info = LAGraph_Malloc((void **)&cursor, symbols_amount ? symbols_amount : 1,
+                          sizeof(size_t), NULL);
+    if (info != GrB_SUCCESS) {
+        LAGraph_Free((void **)&ti->rules, NULL);
+        LAGraph_Free((void **)&ti->offset, NULL);
         memset(ti, 0, sizeof(*ti));
-        return GrB_OUT_OF_MEMORY;
+        return info;
     }
     memcpy(cursor, ti->offset, symbols_amount * sizeof(size_t));
 
@@ -733,7 +741,7 @@ static GrB_Info build_term_index(TermIndex *ti, const CFL_TermRule *terminal_rul
             ti->rules[cursor[A]++] = (TermRule){terminal_rules[z].a};
         }
     }
-    free(cursor);
+    LAGraph_Free((void **)&cursor, NULL);
 
     size_t write_pos = 0;
     for (size_t a = 0; a < symbols_amount; a++) {
@@ -761,8 +769,8 @@ static void free_term_index(TermIndex *ti) {
     if (!ti) {
         return;
     }
-    free(ti->rules);
-    free(ti->offset);
+    LAGraph_Free((void **)&ti->rules, NULL);
+    LAGraph_Free((void **)&ti->offset, NULL);
     memset(ti, 0, sizeof(*ti));
 }
 
@@ -772,17 +780,15 @@ static GrB_Info cfl_edge_append(CFL_EdgeBuffer *b, GrB_Index i, GrB_Index j) {
         if (nc < b->cap || nc > SIZE_MAX / sizeof(GrB_Index)) {
             return GrB_OUT_OF_MEMORY;
         }
-        GrB_Index *ni = realloc(b->rows, nc * sizeof(GrB_Index));
-        if (!ni) {
-            return GrB_OUT_OF_MEMORY;
+        GrB_Info info =
+            LAGraph_Realloc((void **)&b->rows, nc, b->cap, sizeof(GrB_Index), NULL);
+        if (info != GrB_SUCCESS) {
+            return info;
         }
-        b->rows = ni;
-
-        GrB_Index *nj = realloc(b->cols, nc * sizeof(GrB_Index));
-        if (!nj) {
-            return GrB_OUT_OF_MEMORY;
+        info = LAGraph_Realloc((void **)&b->cols, nc, b->cap, sizeof(GrB_Index), NULL);
+        if (info != GrB_SUCCESS) {
+            return info;
         }
-        b->cols = nj;
         b->cap = nc;
     }
     b->rows[b->n] = i;
@@ -799,9 +805,9 @@ static GrB_Info cfl_build_edge_matrix(GrB_Matrix *out, GrB_Index n,
         return GrB_SUCCESS;
     }
 
-    bool_values = malloc(b->n * sizeof(bool));
-    if (!bool_values) {
-        return GrB_OUT_OF_MEMORY;
+    info = LAGraph_Malloc((void **)&bool_values, b->n, sizeof(bool), NULL);
+    if (info != GrB_SUCCESS) {
+        return info;
     }
     memset(bool_values, 1, b->n * sizeof(bool));
 
@@ -810,7 +816,7 @@ static GrB_Info cfl_build_edge_matrix(GrB_Matrix *out, GrB_Index n,
         info = GrB_Matrix_build_BOOL(*out, b->rows, b->cols, bool_values, (GrB_Index)b->n,
                                      GrB_LOR);
     }
-    free(bool_values);
+    LAGraph_Free((void **)&bool_values, NULL);
     return info;
 }
 
@@ -842,11 +848,16 @@ static GrB_Info extract_edges_worklist(GrB_Matrix *edges, const GrB_Matrix *R,
         return GrB_NULL_POINTER;
     }
 
-    fast_paths = calloc(symbols_amount, sizeof(*fast_paths));
-    adj_views = calloc(symbols_amount, sizeof(*adj_views));
-    eb = calloc(symbols_amount, sizeof(*eb));
-    if (!fast_paths || !adj_views || !eb) {
-        info = GrB_OUT_OF_MEMORY;
+    info = LAGraph_Calloc((void **)&fast_paths, symbols_amount, sizeof(*fast_paths), NULL);
+    if (info != GrB_SUCCESS) {
+        goto cleanup;
+    }
+    info = LAGraph_Calloc((void **)&adj_views, symbols_amount, sizeof(*adj_views), NULL);
+    if (info != GrB_SUCCESS) {
+        goto cleanup;
+    }
+    info = LAGraph_Calloc((void **)&eb, symbols_amount, sizeof(*eb), NULL);
+    if (info != GrB_SUCCESS) {
         goto cleanup;
     }
 
@@ -918,11 +929,17 @@ static GrB_Info extract_edges_worklist(GrB_Matrix *edges, const GrB_Matrix *R,
             goto cleanup;
         }
 
-        pair_rows = malloc((size_t)(nz ? nz : 1) * sizeof(GrB_Index));
-        pair_cols = malloc((size_t)(nz ? nz : 1) * sizeof(GrB_Index));
-        pair_vals = malloc((size_t)(nz ? nz : 1) * sizeof(bool));
-        if (!pair_rows || !pair_cols || !pair_vals) {
-            info = GrB_OUT_OF_MEMORY;
+        size_t alloc_nz = (size_t)(nz ? nz : 1);
+        info = LAGraph_Malloc((void **)&pair_rows, alloc_nz, sizeof(GrB_Index), NULL);
+        if (info != GrB_SUCCESS) {
+            goto cleanup;
+        }
+        info = LAGraph_Malloc((void **)&pair_cols, alloc_nz, sizeof(GrB_Index), NULL);
+        if (info != GrB_SUCCESS) {
+            goto cleanup;
+        }
+        info = LAGraph_Malloc((void **)&pair_vals, alloc_nz, sizeof(bool), NULL);
+        if (info != GrB_SUCCESS) {
             goto cleanup;
         }
 
@@ -982,13 +999,15 @@ static GrB_Info extract_edges_worklist(GrB_Matrix *edges, const GrB_Matrix *R,
                 size_t m = end - idx;
                 if (m > target_cols_cap) {
                     size_t ncap = cfl_grow_capacity(target_cols_cap, m);
-                    GrB_Index *njs =
-                        realloc(target_cols_buffer, ncap * sizeof(GrB_Index));
-                    if (!njs) {
+                    if (ncap < target_cols_cap) {
                         info = GrB_OUT_OF_MEMORY;
                         goto cleanup;
                     }
-                    target_cols_buffer = njs;
+                    info = LAGraph_Realloc((void **)&target_cols_buffer, ncap,
+                                           target_cols_cap, sizeof(GrB_Index), NULL);
+                    if (info != GrB_SUCCESS) {
+                        goto cleanup;
+                    }
                     target_cols_cap = ncap;
                 }
 
@@ -1125,31 +1144,31 @@ cleanup:
         for (size_t a = 0; a < symbols_amount; a++) {
             paths_view_close(&fast_paths[a]);
         }
-        free(fast_paths);
+        LAGraph_Free((void **)&fast_paths, NULL);
     }
     if (adj_views) {
         for (size_t a = 0; a < symbols_amount; a++) {
             paths_view_close(&adj_views[a]);
         }
-        free(adj_views);
+        LAGraph_Free((void **)&adj_views, NULL);
     }
     if (eb) {
         for (size_t a = 0; a < symbols_amount; a++) {
-            free(eb[a].rows);
-            free(eb[a].cols);
+            LAGraph_Free((void **)&eb[a].rows, NULL);
+            LAGraph_Free((void **)&eb[a].cols, NULL);
         }
-        free(eb);
+        LAGraph_Free((void **)&eb, NULL);
     }
     free_row_presence(&rp);
     free_binary_index(&bin_idx);
     free_term_index(&term_idx);
     cfl_frontier_free(&cur, symbols_amount);
     cfl_frontier_free(&next, symbols_amount);
-    free(tmp_sort_queue.v);
-    free(target_cols_buffer);
-    free(pair_rows);
-    free(pair_cols);
-    free(pair_vals);
+    LAGraph_Free((void **)&tmp_sort_queue.v, NULL);
+    LAGraph_Free((void **)&target_cols_buffer, NULL);
+    LAGraph_Free((void **)&pair_rows, NULL);
+    LAGraph_Free((void **)&pair_cols, NULL);
+    LAGraph_Free((void **)&pair_vals, NULL);
 
     return info;
 }
@@ -1199,6 +1218,7 @@ GrB_Info LAGraph_CFL_extract_edges(GrB_Matrix *edges, const GrB_Matrix *reach_ma
         GRB_TRY(GrB_Matrix_nrows(&n, reach_matrices[start_nonterm]));
     }
 
+    // Filter out unreachable target pairs early when a pair mask is provided.
     if (pairs != NULL) {
         GrB_Matrix intersection = NULL;
         GRB_TRY(GrB_Matrix_new(&intersection, GrB_BOOL, n, n));
@@ -1216,12 +1236,14 @@ GrB_Info LAGraph_CFL_extract_edges(GrB_Matrix *edges, const GrB_Matrix *reach_ma
         }
     }
 
+    // Count total rules after expanding indexed rule templates.
     for (size_t i = 0; i < rules_count; i++) {
         new_rules_count += (rules[i].indexed_count == 0) ? 1 : rules[i].indexed_count;
     }
     LG_TRY(LAGraph_Calloc((void **)&new_rules, new_rules_count,
                           sizeof(LAGraph_rule_EWCNF), msg));
 
+    // Explode indexed EWCNF rules into explicit non-indexed productions.
     size_t nr_idx = 0;
     for (size_t i = 0; i < rules_count; i++) {
         LAGraph_rule_EWCNF rule = rules[i];
@@ -1234,19 +1256,20 @@ GrB_Info LAGraph_CFL_extract_edges(GrB_Matrix *edges, const GrB_Matrix *reach_ma
                 exploded_rule.indexed = 0;
 
                 if (rule.nonterm != -1 && (rule.indexed & LAGraph_EWNCF_INDEX_NONTERM)) {
-                    exploded_rule.nonterm = rule.nonterm + rule_index;
+                    exploded_rule.nonterm = rule.nonterm + (int32_t)rule_index;
                 }
                 if (rule.prod_A != -1 && (rule.indexed & LAGraph_EWNCF_INDEX_PROD_A)) {
-                    exploded_rule.prod_A = rule.prod_A + rule_index;
+                    exploded_rule.prod_A = rule.prod_A + (int32_t)rule_index;
                 }
                 if (rule.prod_B != -1 && (rule.indexed & LAGraph_EWNCF_INDEX_PROD_B)) {
-                    exploded_rule.prod_B = rule.prod_B + rule_index;
+                    exploded_rule.prod_B = rule.prod_B + (int32_t)rule_index;
                 }
                 new_rules[nr_idx++] = exploded_rule;
             }
         }
     }
 
+    // Expand binary rules (A -> B C) and pattern templates into flat CFL triples.
     for (size_t i = 0; i < new_rules_count; i++) {
         LAGraph_rule_EWCNF bin_rule = new_rules[i];
         if (!(bin_rule.prod_A != -1 && bin_rule.prod_B != -1)) {
@@ -1354,11 +1377,9 @@ GrB_Info LAGraph_CFL_extract_edges(GrB_Matrix *edges, const GrB_Matrix *reach_ma
         EMIT(bin_rule.nonterm, bin_rule.prod_A, bin_rule.prod_B);
     }
 
-    terminal_rules = calloc(new_rules_count ? new_rules_count : 1, sizeof(CFL_TermRule));
-    if (terminal_rules == NULL) {
-        info = GrB_OUT_OF_MEMORY;
-        goto cleanup;
-    }
+    LG_TRY(LAGraph_Calloc((void **)&terminal_rules,
+                          new_rules_count ? new_rules_count : 1,
+                          sizeof(CFL_TermRule), msg));
 
     for (size_t i = 0; i < new_rules_count; i++) {
         LAGraph_rule_EWCNF rule = new_rules[i];
@@ -1374,7 +1395,6 @@ GrB_Info LAGraph_CFL_extract_edges(GrB_Matrix *edges, const GrB_Matrix *reach_ma
                                    terminal_count, pairs));
 
 cleanup:
-    free(terminal_rules);
     LG_FREE_WORK;
     return info;
 }
