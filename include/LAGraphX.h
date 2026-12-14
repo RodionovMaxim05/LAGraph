@@ -1804,12 +1804,115 @@ GrB_Info LAGraph_CFL_AllPaths_adv_free_outputs(
   GrB_Type* all_paths_ptr_t
 );
 
-GrB_Info LAGraph_CFL_extract_edges(GrB_Matrix *edges, const GrB_Matrix *reach_matrices,
-                                   const GrB_Matrix *adj_matrices, size_t symbols_amount,
-                                   const LAGraph_rule_EWCNF *rules, size_t rules_count,
-                                   size_t start_nonterm, const GrB_Matrix pairs,
-                                   char *msg);
+// LAGraph_CFL_extract_edges: Context-Free Language Subgraph Edge Extraction Algorithm
+//
+// Given a graph (represented by terminal adjacency matrices), a context-free grammar in
+// Extended Weak Chomsky Normal Form (represented by `rules`), and precomputed reachability
+// matrices (`reach_matrices`), this function extracts the subgraph consisting of all
+// labeled edges that belong to at least one valid derivation path from `start_nonterm`
+// for target vertex pairs.
+//
+// All grammar symbols (terminals and non-terminals) are enumerated by integers in the
+// range [0, symbols_amount - 1].
+//
+// Note: This function should be called after LAGraph_CFL_reachability_adv (or an
+// equivalent CFL reachability solver). Its output (`reach_matrices`) is used to prune
+// non-productive branches during top-down witness search.
+//
+// Example:
+//
+// Graph:
+//             ┌───┐
+//          a ┌► 6 │
+//            │└───┘
+// ┌───┐   ┌──┴┐   ┌───┐   ┌───┐  b  ┌───┐
+// │ 0 ├──►│ 1 ├──►│ 2 ├──►│ 3 ├────►│ 4 │
+// └───┘ a └─┬─┘ a └───┘ b └───┘     └───┘
+//           │     ┌───┐    ▲ │        ▲
+//          a└────►│ 5 ├───►┘ └────────┘
+//                 └───┘ b         a
+//
+// Grammar (EWCNF): L(S) = { a^n b^n | n >= 1 }
+// Non-terminals: [0 S] [1 X]
+// Terminals:     [2 a] [3 b]
+// Rules:
+//   S -> a X   [0, 2, 1, 0, 0, NULL]
+//   S -> a b   [0, 2, 3, 0, 0, NULL]
+//   X -> S b   [1, 0, 3, 0, 0, NULL]
+//
+// Precomputed input `reach_matrices` (e.g., from LAGraph_CFL_reachability_adv):
+//   Note that `reach_matrices` stores only reachable endpoint pairs (u, v) per symbol,
+//   not the paths or edges connecting them:
+//   - reach_matrices[0] (S): {(0, 4), (1, 3)}
+//   - reach_matrices[1] (X): {(1, 4)}
+//   - reach_matrices[2] (a): {(0, 1), (1, 2), (1, 5), (1, 6), (3, 4)}
+//   - reach_matrices[3] (b): {(2, 3), (5, 3), (3, 4)}
+//
+// 1. Extracting edges for all reachable pairs (pairs = NULL):
+//    Collects all edges from both parallel derivation branches and prunes invalid edges:
+//    - edges[2] (terminal 'a') contains: (0, 1), (1, 2), (1, 5)
+//               (edges (1, 6) and (3, 4) are excluded)
+//    - edges[3] (terminal 'b') contains: (2, 3), (5, 3), (3, 4)
+//    - edges[0], edges[1] (non-terminals) are NULL
+//
+// 2. Extracting edges for a restricted pair set (pairs = {(1, 3)}):
+//    Only derivations connecting vertex 1 to vertex 3 (1-2-3 and 1-5-3) are kept,
+//    so outer edges (0, 1) and (3, 4) are also excluded:
+//    - edges[2] (terminal 'a') contains: (1, 2), (1, 5)
+//    - edges[3] (terminal 'b') contains: (2, 3), (5, 3)
+//    - edges[0], edges[1] are NULL
+//
+// Return values:
+//   GrB_SUCCESS        if completed successfully
+//   GrB_NULL_POINTER   if edges, reach_matrices, adj_matrices is NULL, or rules is NULL
+//                      when rules_count > 0
+//   GrB_INVALID_INDEX  if start_nonterm >= symbols_amount
+//   GrB_OUT_OF_MEMORY  if internal workspace allocation fails
 
+GrB_Info LAGraph_CFL_extract_edges
+(
+    // Output
+    GrB_Matrix *edges,                // Array of output matrices of size symbols_amount.
+                                      // The array itself must be allocated by the caller.
+                                      //
+                                      // On output, for each terminal symbol 't' that has at
+                                      // least one extracted edge, edges[t] is allocated as
+                                      // an n-by-n GrB_BOOL matrix where edges[t](i, j) = true
+                                      // if edge (i, j) with label 't' belongs to at least one
+                                      // valid derivation path.
+                                      //
+                                      // For symbols with no extracted edges (including all
+                                      // non-terminals), edges[k] is set to NULL.
+    // Input
+    const GrB_Matrix *reach_matrices, // Array of reachability matrices of size symbols_amount
+                                      // (e.g., produced by LAGraph_CFL_reachability_adv).
+                                      //
+                                      // reach_matrices[k]: (i, j) == true if and only if
+                                      // there is a path from node i to node j whose edge labels
+                                      // form a word derivable from symbol 'k'.
+                                      // Entries for unused symbols may be NULL.
+    const GrB_Matrix *adj_matrices,   // Array of adjacency matrices representing the graph,
+                                      // of size symbols_amount. Each non-NULL matrix is square
+                                      // (n-by-n), where n is the number of vertices in the graph.
+                                      //
+                                      // adj_matrices[t]: (i, j) == 1 if and only if there
+                                      // is an edge from node i to node j labeled with terminal 't'.
+                                      // Entries corresponding to non-terminals may be NULL.
+    size_t symbols_amount,            // Total number of terminal and non-terminal symbols in the CFG.
+    const LAGraph_rule_EWCNF *rules,  // Array of CFG production rules in Extended Weak Chomsky
+                                      // Normal Form (supports regular, indexed, and pattern rules).
+    size_t rules_count,               // Total number of rules in the `rules` array.
+    size_t start_nonterm,             // Index of the start non-terminal symbol
+                                      // (must be in the range [0, symbols_amount - 1]).
+    const GrB_Matrix pairs,           // Optional n-by-n boolean filter matrix specifying target
+                                      // vertex pairs (u, v) of interest.
+                                      //
+                                      // If non-NULL, edges are extracted only for pairs (u, v)
+                                      // present in both `pairs` and `reach_matrices[start_nonterm]`.
+                                      // If NULL, edges are extracted for all reachable pairs
+                                      // in `reach_matrices[start_nonterm]`.
+    char *msg                         // Message string for error reporting.
+);
 
 //------------------------------------------------------------------------------
 // a simple example of an algorithm
