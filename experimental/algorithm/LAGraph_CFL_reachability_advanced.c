@@ -800,6 +800,8 @@ GrB_Info LAGraph_CFL_reachability_adv(
     TRY(LAGraph_Calloc((void **)&temp_matrices, symbols_amount, sizeof(CFL_Matrix *),
                        msg));
 
+    LG_ASSERT_MSG(!(optimizations & OPT_PAT) || (optimizations & OPT_BLOCK),
+                  GrB_INVALID_VALUE, "OPT_PAT requires OPT_BLOCK.");
     LG_ASSERT_MSG(symbols_amount > 0, GrB_INVALID_VALUE,
                   "The number of symbols must be greater than zero.");
     LG_ASSERT_MSG(rules_count > 0, GrB_INVALID_VALUE,
