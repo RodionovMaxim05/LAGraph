@@ -1475,6 +1475,79 @@ enum {
     LAGraph_EWNCF_INDEX_PROD_B = 1 << 2,
 };
 
+// Classification of indexed family rule types in Context-Free.
+typedef enum {
+    LAGraph_PAT_NONE = 0,
+    LAGraph_PAT_SCALE,   // S           -> X * S  (X plain)
+    LAGraph_PAT_RIGHT,   // G_i         -> S * B_i
+    LAGraph_PAT_LEFT,    // E_i         -> A_i * G_i
+    LAGraph_PAT_CONV,    // S_m         -> sum L * S_{m o el}
+    LAGraph_PAT_EPS,     // S_{m,qs,qe} -> eps
+    LAGraph_PAT_PROJECT  // X           -> S_{m,qs,qe} (* Eps)  (plain X, n x n)
+} LAGraph_Pat_kind;
+
+// Supported algebraic group structures for family operations.
+typedef enum {
+    LAGraph_PAT_GROUP_XOR = 0, // m o x = m ^ x (Bitwise XOR group)
+    // LAGraph_PAT_GROUP_ADD_MOD  // m o x = (m + x) mod N - example
+} LAGraph_Pat_group;
+
+// Where the symbols of one role of the rule live in the ORIGINAL numbering:
+//   id(m, qr, qc, i) = base + m*mask_stride + qr*qrow_stride + qc*qcol_stride + i
+typedef enum {
+    LAGraph_PAT_SYM_PLAIN = 0, // ordinary symbol, `indexed` flags describe it as before
+    LAGraph_PAT_SYM_S,         // S family  -> one n' x (N n') stack
+    LAGraph_PAT_SYM_PATILY     // E / G     -> one (N k n') x n' stack
+} LAGraph_Pat_sym;
+
+// Definition of how symbol IDs for a rule role are mapped/decoded.
+typedef struct {
+    LAGraph_Pat_sym kind; // Symbol category (PLAIN, S, or PATILY)
+    int32_t base;         // Base symbol identifier in the global grammar numbering
+    int64_t mask_stride;  // Stride multiplier for the mask index (m)
+    int64_t qrow_stride;  // Stride multiplier for the source automaton state (qr)
+    int64_t qcol_stride;  // Stride multiplier for the target automaton state (qc)
+} LAGraph_Pat_role;
+
+// Represents an individual transition mapping in the state map.
+//
+// Defines R x R 0/1 automaton state mapping: T[row, col] = 1 indicates that
+// target state `row` accepts the operand in state `col`.
+typedef struct {
+    int32_t row; // Target automaton state row index
+    int32_t col; // Source automaton state column index
+} LAGraph_Pat_state_entry;
+
+// Collection of state transition entries for automaton lifting.
+// A NULL pointer in the rule descriptor denotes an identity mapping.
+typedef struct {
+    uint32_t nnz;                           // Number of non-zero entries in the state map
+    const LAGraph_Pat_state_entry *entries; // Array of state transition entries
+} LAGraph_Pat_state_map;
+
+// Constant representing all group elements simultaneously (used in CONV rule kind)
+#define LAGraph_PAT_ALL_ELEMENTS ((int64_t)-1)
+
+// Descriptor for indexed pattern production rules.
+typedef struct LAGraph_rule_Pat {
+    LAGraph_Pat_kind kind;              // Kind of the pattern rule
+    LAGraph_Pat_group group;            // Algebraic group operation type
+    uint32_t masks;                     // N: Group size (1 if the pattern has no mask index)
+    uint32_t states;                    // R: Number of automaton states (1 if no states)
+    uint32_t idx_count;                 // k: Number of indexed blocks / items (1 if no index i)
+    LAGraph_Pat_role role[3];           // Role mapping descriptors: [0] nonterm, [1] prod_A, [2] prod_B
+
+    // Convolution (CONV) specific fields
+    int64_t element;                    // Specific group element, or LAGraph_PAT_ALL_ELEMENTS 
+                                        // (in which case prod_A is the E family; Ebar_im picks el = im)
+    const LAGraph_Pat_state_map *state; // State transition map for plain prod_A only; NULL = identity
+
+    // Concrete symbol ID for EPS and PROJECT rules:
+    //   - EPS:      S_{m,qr,qc} target block symbol
+    //   - PROJECT:  prod_A = S_{m,qr,qc} source block symbol
+    int32_t block_symbol;
+} LAGraph_rule_Pat;
+
 // Production rule of Context-free grammar in Extended Weak Chomsky Normal Form
 //
 // All grammar symbols (terminal and nonterminals) are presented by natural numbers from range [0; symbols_amount).
@@ -1551,11 +1624,12 @@ enum {
 //   N -> eps
 //   and indexed rules.
  typedef struct {
-    int32_t nonterm;       // LHS nonterminal symbol id
-    int32_t prod_A;        // first RHS symbol id or -1
-    int32_t prod_B;        // second RHS symbol id or -1
-    uint32_t indexed_count; // Number of indexed rules (zero if not indexed)
-    uint8_t indexed;        // Bitmask of indexed symbols
+    int32_t nonterm;             // LHS nonterminal symbol id
+    int32_t prod_A;              // first RHS symbol id or -1
+    int32_t prod_B;              // second RHS symbol id or -1
+    uint32_t indexed_count;      // Number of indexed rules (zero if not indexed)
+    uint8_t indexed;             // Bitmask of indexed symbols
+    const LAGraph_rule_Pat *pat; // Pointer to pattern optimization descriptor (NULL if optimization is not applied)
 } LAGraph_rule_EWCNF;
 
 // LAGraph_CFL_reachability: Context-Free Language Reachability Matrix-Based Algorithm
@@ -1730,6 +1804,115 @@ GrB_Info LAGraph_CFL_AllPaths_adv_free_outputs(
   GrB_Type* all_paths_ptr_t
 );
 
+// LAGraph_CFL_extract_edges: Context-Free Language Subgraph Edge Extraction Algorithm
+//
+// Given a graph (represented by terminal adjacency matrices), a context-free grammar in
+// Extended Weak Chomsky Normal Form (represented by `rules`), and precomputed reachability
+// matrices (`reach_matrices`), this function extracts the subgraph consisting of all
+// labeled edges that belong to at least one valid derivation path from `start_nonterm`
+// for target vertex pairs.
+//
+// All grammar symbols (terminals and non-terminals) are enumerated by integers in the
+// range [0, symbols_amount - 1].
+//
+// Note: This function should be called after LAGraph_CFL_reachability_adv (or an
+// equivalent CFL reachability solver). Its output (`reach_matrices`) is used to prune
+// non-productive branches during top-down witness search.
+//
+// Example:
+//
+// Graph:
+//             ┌───┐
+//          a ┌► 6 │
+//            │└───┘
+// ┌───┐   ┌──┴┐   ┌───┐   ┌───┐  b  ┌───┐
+// │ 0 ├──►│ 1 ├──►│ 2 ├──►│ 3 ├────►│ 4 │
+// └───┘ a └─┬─┘ a └───┘ b └───┘     └───┘
+//           │     ┌───┐    ▲ │        ▲
+//          a└────►│ 5 ├───►┘ └────────┘
+//                 └───┘ b         a
+//
+// Grammar (EWCNF): L(S) = { a^n b^n | n >= 1 }
+// Non-terminals: [0 S] [1 X]
+// Terminals:     [2 a] [3 b]
+// Rules:
+//   S -> a X   [0, 2, 1, 0, 0, NULL]
+//   S -> a b   [0, 2, 3, 0, 0, NULL]
+//   X -> S b   [1, 0, 3, 0, 0, NULL]
+//
+// Precomputed input `reach_matrices` (e.g., from LAGraph_CFL_reachability_adv):
+//   Note that `reach_matrices` stores only reachable endpoint pairs (u, v) per symbol,
+//   not the paths or edges connecting them:
+//   - reach_matrices[0] (S): {(0, 4), (1, 3)}
+//   - reach_matrices[1] (X): {(1, 4)}
+//   - reach_matrices[2] (a): {(0, 1), (1, 2), (1, 5), (1, 6), (3, 4)}
+//   - reach_matrices[3] (b): {(2, 3), (5, 3), (3, 4)}
+//
+// 1. Extracting edges for all reachable pairs (pairs = NULL):
+//    Collects all edges from both parallel derivation branches and prunes invalid edges:
+//    - edges[2] (terminal 'a') contains: (0, 1), (1, 2), (1, 5)
+//               (edges (1, 6) and (3, 4) are excluded)
+//    - edges[3] (terminal 'b') contains: (2, 3), (5, 3), (3, 4)
+//    - edges[0], edges[1] (non-terminals) are NULL
+//
+// 2. Extracting edges for a restricted pair set (pairs = {(1, 3)}):
+//    Only derivations connecting vertex 1 to vertex 3 (1-2-3 and 1-5-3) are kept,
+//    so outer edges (0, 1) and (3, 4) are also excluded:
+//    - edges[2] (terminal 'a') contains: (1, 2), (1, 5)
+//    - edges[3] (terminal 'b') contains: (2, 3), (5, 3)
+//    - edges[0], edges[1] are NULL
+//
+// Return values:
+//   GrB_SUCCESS        if completed successfully
+//   GrB_NULL_POINTER   if edges, reach_matrices, adj_matrices is NULL, or rules is NULL
+//                      when rules_count > 0
+//   GrB_INVALID_INDEX  if start_nonterm >= symbols_amount
+//   GrB_OUT_OF_MEMORY  if internal workspace allocation fails
+
+GrB_Info LAGraph_CFL_extract_edges
+(
+    // Output
+    GrB_Matrix *edges,                // Array of output matrices of size symbols_amount.
+                                      // The array itself must be allocated by the caller.
+                                      //
+                                      // On output, for each terminal symbol 't' that has at
+                                      // least one extracted edge, edges[t] is allocated as
+                                      // an n-by-n GrB_BOOL matrix where edges[t](i, j) = true
+                                      // if edge (i, j) with label 't' belongs to at least one
+                                      // valid derivation path.
+                                      //
+                                      // For symbols with no extracted edges (including all
+                                      // non-terminals), edges[k] is set to NULL.
+    // Input
+    const GrB_Matrix *reach_matrices, // Array of reachability matrices of size symbols_amount
+                                      // (e.g., produced by LAGraph_CFL_reachability_adv).
+                                      //
+                                      // reach_matrices[k]: (i, j) == true if and only if
+                                      // there is a path from node i to node j whose edge labels
+                                      // form a word derivable from symbol 'k'.
+                                      // Entries for unused symbols may be NULL.
+    const GrB_Matrix *adj_matrices,   // Array of adjacency matrices representing the graph,
+                                      // of size symbols_amount. Each non-NULL matrix is square
+                                      // (n-by-n), where n is the number of vertices in the graph.
+                                      //
+                                      // adj_matrices[t]: (i, j) == 1 if and only if there
+                                      // is an edge from node i to node j labeled with terminal 't'.
+                                      // Entries corresponding to non-terminals may be NULL.
+    size_t symbols_amount,            // Total number of terminal and non-terminal symbols in the CFG.
+    const LAGraph_rule_EWCNF *rules,  // Array of CFG production rules in Extended Weak Chomsky
+                                      // Normal Form (supports regular, indexed, and pattern rules).
+    size_t rules_count,               // Total number of rules in the `rules` array.
+    size_t start_nonterm,             // Index of the start non-terminal symbol
+                                      // (must be in the range [0, symbols_amount - 1]).
+    const GrB_Matrix pairs,           // Optional n-by-n boolean filter matrix specifying target
+                                      // vertex pairs (u, v) of interest.
+                                      //
+                                      // If non-NULL, edges are extracted only for pairs (u, v)
+                                      // present in both `pairs` and `reach_matrices[start_nonterm]`.
+                                      // If NULL, edges are extracted for all reachable pairs
+                                      // in `reach_matrices[start_nonterm]`.
+    char *msg                         // Message string for error reporting.
+);
 
 //------------------------------------------------------------------------------
 // a simple example of an algorithm
